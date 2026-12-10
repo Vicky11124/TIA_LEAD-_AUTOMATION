@@ -4,13 +4,13 @@
   "description": "Business Lead Scraper Web Application V2",
   "private": true,
   "scripts": {
-    "start": "cd backend && node dist/server.js",
+    "start": "cd backend && node dist/index.js",
     "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
     "dev:backend": "cd backend && npm run dev",
     "dev:frontend": "cd frontend && npm start",
     "build": "npm run build:backend && npm run build:frontend",
-    "build:backend": "cd backend && npm run build",
-    "build:frontend": "cd frontend && npm run build",
+    "build:backend": "cd backend && npm install --include=dev && npm run build",
+    "build:frontend": "cd frontend && npm install --include=dev && npm run build",
     "install-browsers": "cd backend && npx playwright install"
   },
   "devDependencies": {

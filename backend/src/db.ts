@@ -1,5 +1,6 @@
 import sqlite3 from 'sqlite3';
 import { open, Database } from 'sqlite';
+import fs from 'fs';
 import path from 'path';
 import { runMigrations, AppliedMigration } from './migrations';
 
@@ -7,11 +8,51 @@ let db: Database | null = null;
 let currentDbPath: string | null = null;
 let appliedMigrations: AppliedMigration[] = [];
 
+export function resolveDataDir(): string {
+  const dataDir = (process.env.DATA_DIR || process.env.RENDER_DISK_PATH || '').trim();
+  if (dataDir) {
+    return path.resolve(dataDir);
+  }
+  if (process.env.DB_PATH && process.env.DB_PATH.trim().length > 0) {
+    return path.dirname(path.resolve(process.env.DB_PATH.trim()));
+  }
+  return path.resolve(__dirname, '..');
+}
+
 export function resolveDefaultDbPath(): string {
   if (process.env.DB_PATH && process.env.DB_PATH.trim().length > 0) {
     return path.resolve(process.env.DB_PATH.trim());
   }
+  const explicitDataDir = (process.env.DATA_DIR || process.env.RENDER_DISK_PATH || '').trim();
+  if (explicitDataDir) {
+    return path.join(path.resolve(explicitDataDir), 'leads.db');
+  }
   return path.resolve(__dirname, '..', 'leads.db');
+}
+
+export function resolveExportsDir(): string {
+  const configured = (process.env.DAILY_EXPORT_DIR || '').trim();
+  return configured ? path.resolve(configured) : path.join(resolveDataDir(), 'exports');
+}
+
+export function resolveBackupsDir(): string {
+  const configured = (process.env.BACKUPS_DIR || '').trim();
+  return configured ? path.resolve(configured) : path.join(resolveDataDir(), 'backups');
+}
+
+export function resolveImportsDir(): string {
+  const configured = (process.env.ALLOWED_IMPORT_DIR || '').trim();
+  if (configured) {
+    return path.resolve(configured);
+  }
+  const hasPersistentEnv = Boolean(
+    (process.env.DB_PATH || '').trim() ||
+    (process.env.DATA_DIR || '').trim() ||
+    (process.env.RENDER_DISK_PATH || '').trim()
+  );
+  return hasPersistentEnv
+    ? path.join(resolveDataDir(), 'imports')
+    : path.resolve(__dirname, '..', 'imports');
 }
 
 export async function initializeDb(dbPath?: string): Promise<Database> {
@@ -24,6 +65,8 @@ export async function initializeDb(dbPath?: string): Promise<Database> {
     db = null;
     currentDbPath = null;
   }
+
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 
   db = await open({
     filename: targetPath,

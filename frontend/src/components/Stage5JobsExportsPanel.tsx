@@ -81,7 +81,8 @@ function Stage5JobsExportsPanel() {
     const qs = new URLSearchParams({ type, format });
     if (countryFilter.trim()) qs.set('countryFilter', countryFilter.trim());
     if (industryFilter.trim()) qs.set('industryFilter', industryFilter.trim());
-    const url = `/api/exports/stream?${qs.toString()}`;
+    const base = (axios.defaults.baseURL || '').replace(/\/+$/, '');
+    const url = `${base}/api/exports/stream?${qs.toString()}`;
     window.open(url, '_blank');
     setTimeout(loadJobsAndExports, 1000);
   };

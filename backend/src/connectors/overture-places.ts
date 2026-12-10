@@ -1,4 +1,5 @@
 import fs from 'fs';
+import path from 'path';
 import crypto from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
@@ -333,22 +334,40 @@ export async function checkDuckDbAvailability(): Promise<{
   available: boolean;
   runtime: 'python_duckdb' | 'duckdb_cli' | 'none';
   mode: 'python_duckdb' | 'duckdb_cli' | 'none';
+  command?: string;
   detail: string;
   details: string;
 }> {
-  try {
-    const { stdout } = await execFileAsync('python', ['-c', 'import duckdb; print(duckdb.__version__)'], { timeout: 4000 });
-    const detail = `Python duckdb ${stdout.trim()}`;
-    return { available: true, runtime: 'python_duckdb', mode: 'python_duckdb', detail, details: detail };
-  } catch { /* check CLI */ }
+  const pythonCandidates = [
+    process.env.PYTHON_BIN?.trim(),
+    'python3',
+    'python'
+  ].filter((c): c is string => Boolean(c));
 
-  try {
-    const { stdout } = await execFileAsync('duckdb', ['--version'], { timeout: 4000 });
-    const detail = `DuckDB CLI ${stdout.trim()}`;
-    return { available: true, runtime: 'duckdb_cli', mode: 'duckdb_cli', detail, details: detail };
-  } catch { /* neither installed */ }
+  for (const pyCmd of pythonCandidates) {
+    try {
+      const { stdout } = await execFileAsync(pyCmd, ['-c', 'import duckdb; print(duckdb.__version__)'], { timeout: 4000 });
+      const detail = `Python duckdb ${stdout.trim()} (${pyCmd})`;
+      return { available: true, runtime: 'python_duckdb', mode: 'python_duckdb', command: pyCmd, detail, details: detail };
+    } catch { /* try next python binary */ }
+  }
 
-  const detail = 'Neither Python duckdb ("pip install duckdb") nor duckdb CLI executable is available on PATH. Local GeoJSON/JSON fixtures still work without DuckDB.';
+  const cliCandidates = [
+    process.env.DUCKDB_BIN?.trim(),
+    'duckdb',
+    path.resolve(__dirname, '..', '..', 'bin', process.platform === 'win32' ? 'duckdb.exe' : 'duckdb')
+  ].filter((c): c is string => Boolean(c));
+
+  for (const cliCmd of cliCandidates) {
+    try {
+      if (path.isAbsolute(cliCmd) && !fs.existsSync(cliCmd)) continue;
+      const { stdout } = await execFileAsync(cliCmd, ['--version'], { timeout: 4000 });
+      const detail = `DuckDB CLI ${stdout.trim()} (${cliCmd})`;
+      return { available: true, runtime: 'duckdb_cli', mode: 'duckdb_cli', command: cliCmd, detail, details: detail };
+    } catch { /* try next CLI binary */ }
+  }
+
+  const detail = 'Neither Python duckdb ("pip install duckdb" / python3) nor duckdb CLI executable is installed. Local GeoJSON/JSON fixtures still work without DuckDB.';
   return {
     available: false,
     runtime: 'none',
@@ -360,7 +379,7 @@ export async function checkDuckDbAvailability(): Promise<{
 
 export const defaultDuckDbExecutor: DuckDbQueryExecutor = async (sql: string) => {
   const avail = await checkDuckDbAvailability();
-  if (!avail.available) {
+  if (!avail.available || !avail.command) {
     throw new Error(avail.detail);
   }
 
@@ -377,7 +396,7 @@ export const defaultDuckDbExecutor: DuckDbQueryExecutor = async (sql: string) =>
       'print(json.dumps([dict(zip(cols, row)) for row in res], default=str))'
     ].join('\n');
 
-    const child = execFile('python', ['-c', pyScript], { timeout: 180000, maxBuffer: 25 * 1024 * 1024 });
+    const child = execFile(avail.command, ['-c', pyScript], { timeout: 180000, maxBuffer: 25 * 1024 * 1024 });
     child.stdin?.write(sql);
     child.stdin?.end();
     const stdout = await new Promise<string>((resolve, reject) => {
@@ -395,7 +414,7 @@ export const defaultDuckDbExecutor: DuckDbQueryExecutor = async (sql: string) =>
     return JSON.parse(jsonText || '[]');
   }
 
-  const { stdout } = await execFileAsync('duckdb', ['-json', '-c', sql], { timeout: 180000, maxBuffer: 25 * 1024 * 1024 });
+  const { stdout } = await execFileAsync(avail.command, ['-json', '-c', sql], { timeout: 180000, maxBuffer: 25 * 1024 * 1024 });
   return JSON.parse(stdout || '[]');
 };
 

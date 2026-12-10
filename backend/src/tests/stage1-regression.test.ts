@@ -9,7 +9,16 @@ import { open } from 'sqlite';
 
 process.env.SKIP_AUTO_START = 'true';
 
-import { initializeDb, closeDb, getDbStatus } from '../db';
+import {
+  initializeDb,
+  closeDb,
+  getDbStatus,
+  resolveDataDir,
+  resolveDefaultDbPath,
+  resolveExportsDir,
+  resolveBackupsDir,
+  resolveImportsDir
+} from '../db';
 import { runMigrations } from '../migrations';
 import { calculateLeadScore } from '../scoring/lead-scorer';
 import { getExcelFileBuffer } from '../export/excel-export';
@@ -134,7 +143,13 @@ test('Stage 1.3: Express API endpoints and export/scoring regressions pass on mi
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
   try {
-    // Health
+    // Health (/health and /api/health)
+    const rootHealthRes = await fetch(`${baseUrl}/health`);
+    assert.equal(rootHealthRes.status, 200);
+    const rootHealthJson = (await rootHealthRes.json()) as any;
+    assert.equal(rootHealthJson.status, 'ok');
+    assert.equal(rootHealthJson.businesses_count, preRowCount);
+
     const healthRes = await fetch(`${baseUrl}/api/health`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as any;
@@ -142,6 +157,23 @@ test('Stage 1.3: Express API endpoints and export/scoring regressions pass on mi
     assert.equal(healthJson.journal_mode.toLowerCase(), 'wal');
     assert.ok(healthJson.migration_version >= 4);
     assert.equal(healthJson.businesses_count, preRowCount);
+    assert.ok(healthJson.data_dir);
+    assert.ok(healthJson.exports_dir);
+    assert.ok(healthJson.backups_dir);
+
+    // Persistent DB_PATH / DATA_DIR path resolution
+    const prevDbPath = process.env.DB_PATH;
+    try {
+      process.env.DB_PATH = path.join(os.tmpdir(), 'render-disk-sim', 'leads.db');
+      assert.equal(resolveDefaultDbPath(), path.resolve(process.env.DB_PATH));
+      assert.equal(resolveDataDir(), path.dirname(path.resolve(process.env.DB_PATH)));
+      assert.equal(resolveExportsDir(), path.join(path.dirname(path.resolve(process.env.DB_PATH)), 'exports'));
+      assert.equal(resolveBackupsDir(), path.join(path.dirname(path.resolve(process.env.DB_PATH)), 'backups'));
+      assert.equal(resolveImportsDir(), path.join(path.dirname(path.resolve(process.env.DB_PATH)), 'imports'));
+    } finally {
+      if (prevDbPath === undefined) delete process.env.DB_PATH;
+      else process.env.DB_PATH = prevDbPath;
+    }
 
     // Businesses list & filters
     const listRes = await fetch(`${baseUrl}/api/businesses`);

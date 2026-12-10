@@ -1,12 +1,9 @@
 import fs from 'fs';
 import path from 'path';
+import { resolveImportsDir } from '../db';
 
 export function getAllowedImportDir(): string {
-  const configured = (process.env.ALLOWED_IMPORT_DIR || '').trim();
-  if (configured) {
-    return path.resolve(configured);
-  }
-  return path.resolve(__dirname, '..', '..', 'imports');
+  return resolveImportsDir();
 }
 
 function isInsideDir(baseDir: string, targetPath: string): boolean {

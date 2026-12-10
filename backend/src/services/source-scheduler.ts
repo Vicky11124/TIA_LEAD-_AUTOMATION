@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { Database } from 'sqlite';
-import { getDb } from '../db';
+import { getDb, resolveExportsDir } from '../db';
 import {
   checkDuckDbAvailability,
   discoverLatestOvertureRelease
@@ -19,8 +19,7 @@ let schedulerTimer: NodeJS.Timeout | null = null;
 let tickInFlight = false;
 
 export function getExportOutputDir(): string {
-  const configured = (process.env.DAILY_EXPORT_DIR || '').trim();
-  return configured ? path.resolve(configured) : path.resolve(__dirname, '..', '..', 'exports');
+  return resolveExportsDir();
 }
 
 export async function getAutomationSettings(db: Database) {

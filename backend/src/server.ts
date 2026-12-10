@@ -4,7 +4,15 @@ import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import path from 'path';
 import fs from 'fs';
-import { initializeDb, getDb, getDbStatus } from './db';
+import {
+  initializeDb,
+  getDb,
+  getDbStatus,
+  closeDb,
+  resolveDataDir,
+  resolveExportsDir,
+  resolveBackupsDir
+} from './db';
 import { collectFromGooglePlacesApi } from './collectors/google-places-api';
 import { collectFromGoogleMaps } from './collectors/google-maps';
 import { collectFromDirectories } from './collectors/directories';
@@ -21,7 +29,7 @@ import { createStage4Router } from './routes/stage4-routes';
 import { createStage5Router } from './routes/stage5-routes';
 import { createAutomationRouter } from './routes/automation-routes';
 import { recoverInterruptedJobs } from './services/job-queue';
-import { startSchedulerLoop } from './services/source-scheduler';
+import { startSchedulerLoop, stopSchedulerLoop } from './services/source-scheduler';
 import { Business, ScrapingRequest, ScraperProgress } from './types';
 
 // Load .env variables
@@ -79,7 +87,7 @@ wss.on('connection', (ws: WebSocket) => {
 
 // ─── Routes ────────────────────────────────────────────────────────────────────
 
-app.get('/api/health', async (_req: Request, res: Response) => {
+const healthHandler = async (_req: Request, res: Response) => {
   try {
     const db = getDb();
     const dbStatus = await getDbStatus();
@@ -89,12 +97,19 @@ app.get('/api/health', async (_req: Request, res: Response) => {
       journal_mode: dbStatus.journal_mode,
       migration_version: dbStatus.migrations.length > 0 ? dbStatus.migrations[dbStatus.migrations.length - 1].version : 0,
       migrations_applied: dbStatus.migrations.length,
-      businesses_count: countRow?.count ?? 0
+      businesses_count: countRow?.count ?? 0,
+      db_path: dbStatus.path,
+      data_dir: resolveDataDir(),
+      exports_dir: resolveExportsDir(),
+      backups_dir: resolveBackupsDir()
     });
   } catch (error) {
     res.status(500).json({ status: 'error', error: error instanceof Error ? error.message : 'Health check failed' });
   }
-});
+};
+
+app.get('/health', healthHandler);
+app.get('/api/health', healthHandler);
 
 app.get('/api/businesses', async (req: Request, res: Response) => {
   try {
@@ -607,7 +622,26 @@ async function saveBusinessToDb(db: any, business: Business): Promise<void> {
   }
 }
 
+let serverStarted = false;
+let shutdownHooksRegistered = false;
+
+async function shutdownGracefully(signal: string) {
+  console.log(`Received ${signal}; shutting down cleanly...`);
+  stopSchedulerLoop();
+  try {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  } catch { /* ignore */ }
+  try {
+    await closeDb();
+  } catch (err) {
+    console.error('Error closing database:', err);
+  }
+  process.exit(0);
+}
+
 async function start() {
+  if (serverStarted) return;
+  serverStarted = true;
   try {
     const db = await initializeDb();
     console.log('Database initialized');
@@ -616,9 +650,16 @@ async function start() {
       console.log(`Recovered ${recovered.length} interrupted background job(s) from checkpoint: [${recovered.join(', ')}]`);
     }
     startSchedulerLoop();
-    const PORT = process.env.PORT || 3001;
-    server.listen(PORT, () => console.log(`Backend server running on http://localhost:${PORT}`));
+    if (!shutdownHooksRegistered) {
+      shutdownHooksRegistered = true;
+      process.once('SIGTERM', () => void shutdownGracefully('SIGTERM'));
+      process.once('SIGINT', () => void shutdownGracefully('SIGINT'));
+    }
+    const PORT = Number(process.env.PORT) || 3001;
+    const HOST = '0.0.0.0';
+    server.listen(PORT, HOST, () => console.log(`Backend server running on http://${HOST}:${PORT}`));
   } catch (error) {
+    serverStarted = false;
     console.error('Failed to start server:', error);
     process.exit(1);
   }

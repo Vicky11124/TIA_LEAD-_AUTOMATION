@@ -1,0 +1,67 @@
+# Dependencies
+node_modules/
+/.pnp
+.pnp.js
+
+# Build & test output
+dist/
+build/
+coverage/
+
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Database, backups & WAL files
+leads.db
+leads.xlsx
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.bak
+backups/
+backend/backups/
+
+# Large datasets, imports & exports
+imports/
+backend/imports/
+exports/
+backend/exports/
+*.osm.pbf
+*.pbf
+*.parquet
+*.csv
+*.xlsx
+*.zip
+
+# Python / DuckDB cache
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Logs & debug artifacts
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+runtime_error_screenshot.png
+
+# IDE, OS & workspace tooling
+.vscode/
+.idea/
+.kilo/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.cache/
+.parcel-cache/

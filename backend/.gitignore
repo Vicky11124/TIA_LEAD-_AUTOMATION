@@ -1,0 +1,59 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Build output
+dist/
+build/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Database & backups
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.duckdb
+*.duckdb.wal
+*.bak
+backups/
+
+# Imports, exports & large datasets
+imports/
+exports/
+*.osm.pbf
+*.pbf
+*.parquet
+*.csv
+*.xlsx
+*.zip
+
+# Logs & debug artifacts
+logs/
+*.log
+runtime_error_screenshot.png
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Cache
+.cache/
+.parcel-cache/

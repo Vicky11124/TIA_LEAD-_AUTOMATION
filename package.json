@@ -1,0 +1,19 @@
+{
+  "name": "lead-scraper-web",
+  "version": "2.0.0",
+  "description": "Business Lead Scraper Web Application V2",
+  "private": true,
+  "scripts": {
+    "start": "cd backend && node dist/server.js",
+    "dev": "concurrently \"npm run dev:backend\" \"npm run dev:frontend\"",
+    "dev:backend": "cd backend && npm run dev",
+    "dev:frontend": "cd frontend && npm start",
+    "build": "npm run build:backend && npm run build:frontend",
+    "build:backend": "cd backend && npm run build",
+    "build:frontend": "cd frontend && npm run build",
+    "install-browsers": "cd backend && npx playwright install"
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}

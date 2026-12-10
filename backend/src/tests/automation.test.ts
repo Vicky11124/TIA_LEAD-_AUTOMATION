@@ -437,6 +437,57 @@ test('Automation.4: Automation API endpoints work and daily CSV snapshot updates
     const patched: any = await patchRes.json();
     assert.equal(patched.daily_export_hour_utc, 6);
 
+    // Release check endpoints across non-Overture connectors, CORS preflight, and 404 validation
+    const preflightRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/overture_places/check-release`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://tia-lead-automation.vercel.app',
+        'Access-Control-Request-Method': 'POST'
+      }
+    });
+    assert.ok([200, 204].includes(preflightRes.status));
+    assert.ok(preflightRes.headers.get('access-control-allow-origin'));
+
+    for (const srcCode of ['companies_house', 'openstreetmap', 'sec_edgar', 'official_website_seed']) {
+      const crRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/${srcCode}/check-release`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}'
+      });
+      assert.equal(crRes.status, 200);
+      const crJson: any = await crRes.json();
+      assert.equal(crJson.sourceCode, srcCode);
+      assert.equal(crJson.hasUpdate, false);
+      assert.equal(crJson.status, 'no_feed_configured');
+      assert.ok(crJson.note && crJson.note.length > 0);
+      assert.ok(crJson.checkedAt);
+    }
+
+    const notFoundRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/unknown_source/check-release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(notFoundRes.status, 404);
+
+    // Local file config triggers update_available without enabling schedule
+    const sampleFile = path.join(tmpDir, 'sample_seed.csv');
+    fs.writeFileSync(sampleFile, 'company_name,website\nAcme,https://acme.example.co.uk\n');
+    const dbConn = await initializeDb(copyDb);
+    await dbConn.run(
+      `UPDATE source_schedules SET config_json = ? WHERE source_code = 'official_website_seed'`,
+      [JSON.stringify({ filePath: sampleFile })]
+    );
+    const fileCrRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/official_website_seed/check-release`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    assert.equal(fileCrRes.status, 200);
+    const fileCrJson: any = await fileCrRes.json();
+    assert.equal(fileCrJson.hasUpdate, true);
+    assert.equal(fileCrJson.status, 'update_available');
+
     const db = await initializeDb(copyDb);
     const snap = await runDailyExportSnapshot(db, path.join(tmpDir, 'daily_csv'));
     assert.ok(fs.existsSync(snap.filePath));

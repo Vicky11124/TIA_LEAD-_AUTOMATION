@@ -49,6 +49,11 @@ function AutomationDashboardPanel() {
   const [runLimit, setRunLimit] = useState(25);
   const [runDryRun, setRunDryRun] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [checkingSource, setCheckingSource] = useState<string | null>(null);
+  const [releaseFeedback, setReleaseFeedback] = useState<{
+    kind: 'success' | 'notice' | 'error';
+    text: string;
+  } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -98,18 +103,33 @@ function AutomationDashboardPanel() {
   const checkRelease = async (sourceCode: string) => {
     setErrorMsg(null);
     setStatusMsg(null);
+    setReleaseFeedback(null);
+    setCheckingSource(sourceCode);
     setBusy(true);
     try {
       const res = await axios.post(`/api/automation/schedules/${encodeURIComponent(sourceCode)}/check-release`, {});
-      setStatusMsg(
-        `${sourceCode} release check: latest=${res.data.latestReleaseId || 'n/a'}, hasUpdate=${Boolean(
-          res.data.hasUpdate
-        )} (${res.data.note || ''})`
-      );
+      const data = res.data || {};
+      const note = data.note || data.details?.note || '';
+      const latest = data.latestReleaseId || 'n/a';
+      const hasUpdate = Boolean(data.hasUpdate);
+      const summary = hasUpdate
+        ? `${sourceCode}: New release available (${latest}).${note ? ` ${note}` : ''}`
+        : `${sourceCode}: No new release (latest=${latest}).${note ? ` ${note}` : ''}`;
+      setStatusMsg(summary);
+      setReleaseFeedback({
+        kind: hasUpdate ? 'success' : 'notice',
+        text: summary
+      });
       await loadOverview();
     } catch (err: any) {
-      setErrorMsg(err?.response?.data?.error || `Release check failed for ${sourceCode}.`);
+      const msg = err?.response?.data?.error || err?.message || `Release check failed for ${sourceCode}.`;
+      setErrorMsg(msg);
+      setReleaseFeedback({
+        kind: 'error',
+        text: `${sourceCode} release check failed: ${msg}`
+      });
     } finally {
+      setCheckingSource(null);
       setBusy(false);
     }
   };
@@ -363,6 +383,20 @@ function AutomationDashboardPanel() {
         <p className="panel-subtitle">
           Each source has an independent cadence (do not assume daily) and checks for new releases or updated files before importing.
         </p>
+        {releaseFeedback && (
+          <div
+            className={
+              releaseFeedback.kind === 'error'
+                ? 'stage2-error'
+                : releaseFeedback.kind === 'success'
+                  ? 'stage2-success'
+                  : 'stage2-notice'
+            }
+            role="status"
+          >
+            {releaseFeedback.text}
+          </div>
+        )}
         <div style={{ overflowX: 'auto' }}>
           <table className="stage2-table">
             <thead>
@@ -420,6 +454,11 @@ function AutomationDashboardPanel() {
                     <span className={`badge ${s.last_status === 'failed' ? 'badge-danger' : 'badge-neutral'}`}>
                       {s.last_status || 'idle'}
                     </span>
+                    {s.last_checked_at && (
+                      <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: '0.2rem' }}>
+                        Checked: {s.last_checked_at}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <button
@@ -428,7 +467,7 @@ function AutomationDashboardPanel() {
                       onClick={() => checkRelease(s.source_code)}
                       disabled={busy}
                     >
-                      Check Release
+                      {checkingSource === s.source_code ? 'Checking...' : 'Check Release'}
                     </button>
                   </td>
                 </tr>

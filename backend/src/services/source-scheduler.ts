@@ -140,41 +140,63 @@ export async function checkSourceReleaseStatus(
 
   let latestReleaseId: string | null = null;
   let hasUpdate = false;
+  let status: 'update_available' | 'up_to_date' | 'no_feed_configured' = 'no_feed_configured';
+  let note = '';
   let details: Record<string, unknown> = {};
 
   if (sourceCode === 'overture_places') {
     const info = await discoverLatestOvertureRelease({
       stacCatalogUrl: options.stacCatalogUrl,
       lastReleaseId: sched.last_release_id,
+      countryCode: sched.country_filter || undefined,
       httpGet: options.httpGet
     });
     latestReleaseId = info.releaseId;
     hasUpdate = Boolean(info.isNewerThanLast);
-    details = { ...info };
+    status = hasUpdate ? 'update_available' : 'up_to_date';
+    note = hasUpdate
+      ? `New Overture STAC release ${info.releaseId} available.`
+      : `Already up to date on Overture release ${info.releaseId}.`;
+    details = { ...info, note };
   } else {
-    const cfg = sched.config_json ? JSON.parse(sched.config_json) : {};
+    let cfg: Record<string, any> = {};
+    try {
+      cfg = sched.config_json ? JSON.parse(sched.config_json) : {};
+    } catch {
+      cfg = {};
+    }
     if (cfg.filePath && fs.existsSync(cfg.filePath)) {
       const stat = fs.statSync(cfg.filePath);
       latestReleaseId = `file:${stat.size}:${Math.floor(stat.mtimeMs)}`;
       hasUpdate = !sched.last_release_id || sched.last_release_id !== latestReleaseId;
-      details = { filePath: cfg.filePath, sizeBytes: stat.size, mtime: stat.mtime.toISOString() };
+      status = hasUpdate ? 'update_available' : 'up_to_date';
+      note = hasUpdate
+        ? `Updated local source file detected (${stat.size} bytes).`
+        : 'Configured source file has not changed since last import.';
+      details = { filePath: path.basename(String(cfg.filePath)), sizeBytes: stat.size, mtime: stat.mtime.toISOString(), note };
     } else {
       latestReleaseId = sched.last_release_id || null;
       hasUpdate = false;
-      details = { note: 'No configured local file path or remote release feed for automatic polling.' };
+      status = 'no_feed_configured';
+      note = 'No configured local file path or remote release feed for automatic polling.';
+      details = { note };
     }
   }
 
+  const checkedAt = new Date().toISOString();
   await db.run(
-    `UPDATE source_schedules SET last_checked_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE source_code = ?`,
-    [sourceCode]
+    `UPDATE source_schedules SET last_checked_at = ?, updated_at = CURRENT_TIMESTAMP WHERE source_code = ?`,
+    [checkedAt, sourceCode]
   );
 
   return {
     sourceCode,
+    status,
     hasUpdate,
     latestReleaseId,
     lastReleaseId: sched.last_release_id,
+    checkedAt,
+    note,
     details
   };
 }

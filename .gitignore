@@ -20,6 +20,7 @@ leads.xlsx
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
 *.sqlite3
 *.duckdb
@@ -27,6 +28,9 @@ leads.xlsx
 *.bak
 backups/
 backend/backups/
+backend/bin/
+tmp/
+.vercel/
 
 # Large datasets, imports & exports
 imports/

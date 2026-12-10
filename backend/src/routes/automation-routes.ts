@@ -84,15 +84,22 @@ export function createAutomationRouter(): Router {
   });
 
   router.post('/automation/schedules/:sourceCode/check-release', async (req: Request, res: Response) => {
+    const sourceCode = String(req.params.sourceCode || '').trim();
+    if (!sourceCode) {
+      res.status(400).json({ error: 'sourceCode parameter is required' });
+      return;
+    }
     try {
       const db = getDb();
-      const result = await checkSourceReleaseStatus(db, req.params.sourceCode, {
-        stacCatalogUrl: req.body?.stacCatalogUrl
+      const result = await checkSourceReleaseStatus(db, sourceCode, {
+        stacCatalogUrl: typeof req.body?.stacCatalogUrl === 'string' ? req.body.stacCatalogUrl : undefined
       });
       res.json(result);
     } catch (err: any) {
       const msg = err?.message || 'Failed to check release';
-      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+      console.error(`[Automation] Release check failed for "${sourceCode}": ${msg}`);
+      const status = msg.includes('not found') ? 404 : /ENOTFOUND|ECONN|ETIMEDOUT|timeout|status code/i.test(msg) ? 502 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 

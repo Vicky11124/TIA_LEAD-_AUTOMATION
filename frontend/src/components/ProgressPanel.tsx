@@ -39,8 +39,10 @@ function ProgressPanel({ progress }: ProgressPanelProps) {
     }
   }, [progress]);
 
+  const progressType = progress?.type;
+
   useEffect(() => {
-    if (!progress || progress.type !== 'progress') return;
+    if (progressType !== 'progress') return;
 
     const timer = setInterval(() => {
       setLocalElapsed((prev) => prev + 1);
@@ -48,7 +50,7 @@ function ProgressPanel({ progress }: ProgressPanelProps) {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [progress?.type]);
+  }, [progressType]);
 
   if (!progress) return null;
 

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import './App.css';
 import SearchPanel from './components/SearchPanel';
 import ProgressPanel from './components/ProgressPanel';
@@ -57,29 +57,7 @@ function App() {
   const [filterEmail, setFilterEmail] = useState(false);
   const [filterWebsite, setFilterWebsite] = useState(false);
 
-  useEffect(() => {
-    loadBusinesses();
-    setupWebSocket();
-  }, []);
-
-  useEffect(() => {
-    loadBusinesses();
-  }, [sortBy, filterEmail, filterWebsite]);
-
-  const setupWebSocket = () => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}`);
-    ws.onmessage = (event) => {
-      const data: ScraperProgress = JSON.parse(event.data);
-      setProgress(data);
-      if (data.type === 'complete') { setIsScraping(false); loadBusinesses(); }
-      else if (data.type === 'error') { setIsScraping(false); }
-    };
-    ws.onerror = () => console.error('WebSocket error');
-    return () => ws.close();
-  };
-
-  const loadBusinesses = async () => {
+  const loadBusinesses = useCallback(async () => {
     try {
       if (searchText) {
         const response = await axios.get(`/api/businesses/search?q=${encodeURIComponent(searchText)}`);
@@ -93,7 +71,33 @@ function App() {
     } catch (error) {
       console.error('Failed to load businesses:', error);
     }
-  };
+  }, [searchText, sortBy, filterEmail, filterWebsite]);
+
+  const loadBusinessesRef = useRef(loadBusinesses);
+  useEffect(() => {
+    loadBusinessesRef.current = loadBusinesses;
+  }, [loadBusinesses]);
+
+  useEffect(() => {
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${protocol}//${window.location.host}`);
+    ws.onmessage = (event) => {
+      const data: ScraperProgress = JSON.parse(event.data);
+      setProgress(data);
+      if (data.type === 'complete') {
+        setIsScraping(false);
+        loadBusinessesRef.current();
+      } else if (data.type === 'error') {
+        setIsScraping(false);
+      }
+    };
+    ws.onerror = () => console.error('WebSocket error');
+    return () => ws.close();
+  }, []);
+
+  useEffect(() => {
+    loadBusinesses();
+  }, [loadBusinesses]);
 
   const handleSearch = (keyword: string, location: string, numResults: number, sources: string[]) => {
     setIsScraping(true);

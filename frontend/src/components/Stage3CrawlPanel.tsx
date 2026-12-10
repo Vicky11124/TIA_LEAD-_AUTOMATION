@@ -26,16 +26,27 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
 
   const [batchLimit, setBatchLimit] = useState(10);
   const [busy, setBusy] = useState(false);
+  const [tavilyStatus, setTavilyStatus] = useState<any>(null);
+  const [tavilyCompanies, setTavilyCompanies] = useState<any[]>([]);
+  const [tavilyFilter, setTavilyFilter] = useState('pending');
+  const [tavilyPage, setTavilyPage] = useState(1);
+  const [tavilyTotalPages, setTavilyTotalPages] = useState(1);
+  const [tavilyLogs, setTavilyLogs] = useState<any[]>([]);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [tavilyBatchSize, setTavilyBatchSize] = useState(10);
+  const [tavilyBusyAction, setTavilyBusyAction] = useState<string | null>(null);
+  const [tavilyFeedback, setTavilyFeedback] = useState<{ kind: 'success' | 'notice' | 'error'; text: string } | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
-      const [qRes, wcRes, jobsRes, cpRes] = await Promise.all([
+      const [qRes, wcRes, jobsRes, cpRes, tvRes] = await Promise.all([
         axios.get(`/api/qualification/results?status=${encodeURIComponent(qualFilter)}&missingOnly=${missingOnly}&page=${qualPage}&pageSize=15`),
         axios.get(`/api/discovery/candidates?status=${encodeURIComponent(candFilter)}&page=1&pageSize=20`),
         axios.get('/api/crawl/jobs?page=1&pageSize=10'),
-        axios.get(`/api/contacts/candidates?reviewStatus=${encodeURIComponent(contactFilter)}&page=1&pageSize=25`)
+        axios.get(`/api/contacts/candidates?reviewStatus=${encodeURIComponent(contactFilter)}&page=1&pageSize=25`),
+        axios.get(`/api/discovery/tavily/status?filter=${encodeURIComponent(tavilyFilter)}&page=${tavilyPage}&pageSize=10`)
       ]);
       setSummary(qRes.data.summary || null);
       setQualRows(qRes.data.items || []);
@@ -43,10 +54,14 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
       setWebsiteCandidates(wcRes.data.items || []);
       setCrawlJobs(jobsRes.data.items || []);
       setContactCandidates(cpRes.data.items || []);
+      setTavilyStatus(tvRes.data.summary || null);
+      setTavilyCompanies(tvRes.data.companies?.items || []);
+      setTavilyTotalPages(tvRes.data.companies?.totalPages || 1);
+      setTavilyLogs(tvRes.data.logs?.items || []);
     } catch {
       setErrorMsg('Failed to load Stage 3 pipeline data.');
     }
-  }, [qualFilter, missingOnly, qualPage, candFilter, contactFilter]);
+  }, [qualFilter, missingOnly, qualPage, candFilter, contactFilter, tavilyFilter, tavilyPage]);
 
   useEffect(() => {
     loadAll();
@@ -107,6 +122,76 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleTestTavily = async () => {
+    setTavilyBusyAction('test');
+    setTavilyFeedback(null);
+    try {
+      const res = await axios.post('/api/discovery/tavily/test', {});
+      setTavilyFeedback({ kind: 'success', text: res.data.message || 'Tavily connection verified.' });
+      await loadAll();
+    } catch (err: any) {
+      setTavilyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || err?.message || 'Tavily connection test failed.'
+      });
+    } finally {
+      setTavilyBusyAction(null);
+    }
+  };
+
+  const handleTavilyRunBatch = async (companyIds?: number[]) => {
+    setTavilyBusyAction(companyIds ? 'selected' : 'batch');
+    setTavilyFeedback(null);
+    try {
+      const res = await axios.post('/api/discovery/tavily/run', {
+        companyIds,
+        limit: tavilyBatchSize,
+        forceRetry: Boolean(companyIds && companyIds.length > 0)
+      });
+      const d = res.data;
+      setTavilyFeedback({
+        kind: d.failed > 0 && d.confirmed === 0 ? 'error' : d.confirmed > 0 ? 'success' : 'notice',
+        text: `Tavily batch completed: ${d.processed} searched (${d.confirmed} confirmed, ${d.needsReview} review, ${d.noneFound} none found, ${d.failed} failed, ${d.creditsConsumed} credits used).`
+      });
+      if (companyIds) setSelectedIds([]);
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setTavilyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || err?.message || 'Tavily website discovery failed.'
+      });
+    } finally {
+      setTavilyBusyAction(null);
+    }
+  };
+
+  const handleTavilyRetryFailed = async () => {
+    setTavilyBusyAction('retry');
+    setTavilyFeedback(null);
+    try {
+      const res = await axios.post('/api/discovery/tavily/retry-failed', { limit: tavilyBatchSize });
+      const d = res.data;
+      setTavilyFeedback({
+        kind: d.failed > 0 && d.confirmed === 0 ? 'error' : d.confirmed > 0 ? 'success' : 'notice',
+        text: `Retried failed searches: ${d.processed} processed (${d.confirmed} confirmed, ${d.needsReview} review, ${d.failed} failed, ${d.creditsConsumed} credits used).`
+      });
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setTavilyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || err?.message || 'Retry failed searches errored.'
+      });
+    } finally {
+      setTavilyBusyAction(null);
+    }
+  };
+
+  const toggleSelectedCompany = (id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
   const handleResolveWebsite = async (id: number, action: 'approve' | 'reject') => {
@@ -189,7 +274,252 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
 
       <div className="stage2-panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-          <h2>Website Candidates</h2>
+          <div>
+            <h2>Website Discovery (Tavily Search API)</h2>
+            <p className="panel-subtitle">
+              Basic search (max 5 results/company), excludes directories &amp; registries, skips already confirmed websites, and spends credits only on manual trigger.
+            </p>
+          </div>
+          {tavilyStatus && (
+            <span className={`status-pill ${tavilyStatus.apiKeyConfigured ? 'ok' : 'warn'}`}>
+              {tavilyStatus.apiKeyConfigured ? 'TAVILY_API_KEY Configured' : 'TAVILY_API_KEY Not Set'}
+            </span>
+          )}
+        </div>
+
+        {tavilyStatus && (
+          <div className="source-cards-grid" style={{ marginTop: '0.75rem' }}>
+            <div className="source-card">
+              <div className="source-meta-line">Pending Companies</div>
+              <strong>{tavilyStatus.pendingCompanies ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Search Completed</div>
+              <strong>{tavilyStatus.searchCompleted ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Websites Found</div>
+              <strong>{tavilyStatus.websitesFound ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Manual Review Required</div>
+              <strong>{tavilyStatus.manualReviewRequired ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Search Failures</div>
+              <strong>{tavilyStatus.searchFailures ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Tavily Credits Consumed</div>
+              <strong>{tavilyStatus.tavilyCreditsConsumed ?? 0}</strong>
+            </div>
+          </div>
+        )}
+
+        {tavilyFeedback && (
+          <div
+            className={
+              tavilyFeedback.kind === 'error'
+                ? 'stage2-error'
+                : tavilyFeedback.kind === 'success'
+                  ? 'stage2-success'
+                  : 'stage2-notice'
+            }
+          >
+            {tavilyFeedback.text}
+          </div>
+        )}
+
+        <div className="stage2-form-grid" style={{ marginTop: '0.75rem' }}>
+          <div className="stage2-field">
+            <label>Tavily Batch Size (1–50)</label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={tavilyBatchSize}
+              onChange={(e) => setTavilyBatchSize(Math.min(50, Math.max(1, Number(e.target.value) || 10)))}
+            />
+          </div>
+          <div className="stage2-field">
+            <label>Filter Companies</label>
+            <select
+              className="filter-select"
+              value={tavilyFilter}
+              onChange={(e) => {
+                setTavilyFilter(e.target.value);
+                setTavilyPage(1);
+              }}
+            >
+              <option value="pending">Pending Discovery</option>
+              <option value="companies_house_pending">Companies House Missing Website</option>
+              <option value="confirmed">Website Confirmed</option>
+              <option value="needs_review">Needs Manual Review</option>
+              <option value="failed">Search Failures</option>
+              <option value="none_found">None Found</option>
+              <option value="">All Unique Companies</option>
+            </select>
+          </div>
+          <div className="stage2-field" style={{ display: 'flex', alignItems: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleTestTavily}
+              disabled={Boolean(tavilyBusyAction)}
+            >
+              {tavilyBusyAction === 'test' ? 'Testing...' : 'Test Tavily Connection'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => handleTavilyRunBatch()}
+              disabled={Boolean(tavilyBusyAction)}
+            >
+              {tavilyBusyAction === 'batch' ? 'Searching Batch...' : 'Process Next Batch'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => handleTavilyRunBatch(selectedIds)}
+              disabled={Boolean(tavilyBusyAction) || selectedIds.length === 0}
+            >
+              {tavilyBusyAction === 'selected' ? 'Searching Selected...' : `Search Selected (${selectedIds.length})`}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleTavilyRetryFailed}
+              disabled={Boolean(tavilyBusyAction)}
+            >
+              {tavilyBusyAction === 'retry' ? 'Retrying Failed...' : 'Retry Failed Searches'}
+            </button>
+          </div>
+        </div>
+
+        <div className="stage2-table-wrap">
+          <table className="stage2-table">
+            <thead>
+              <tr>
+                <th>Select</th>
+                <th>Company</th>
+                <th>Source / Reg #</th>
+                <th>Location</th>
+                <th>Discovered Website</th>
+                <th>Source Result / Query</th>
+                <th>Confidence</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {tavilyCompanies.length === 0 ? (
+                <tr><td colSpan={8}>No companies match the selected discovery filter.</td></tr>
+              ) : tavilyCompanies.map((c) => (
+                <tr key={c.id}>
+                  <td>
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.includes(c.id)}
+                      onChange={() => toggleSelectedCompany(c.id)}
+                    />
+                  </td>
+                  <td><strong>{c.name}</strong></td>
+                  <td style={{ fontSize: '0.8rem' }}>
+                    {c.source || '—'}
+                    {c.registration_number && <div>#{c.registration_number}</div>}
+                  </td>
+                  <td>{[c.city, c.country_code].filter(Boolean).join(', ') || '—'}</td>
+                  <td>
+                    {c.website ? (
+                      <a href={c.website} target="_blank" rel="noopener noreferrer">{c.domain || c.website}</a>
+                    ) : '—'}
+                  </td>
+                  <td style={{ fontSize: '0.78rem', maxWidth: '240px', wordBreak: 'break-word' }}>
+                    {c.website_discovery_source_url ? (
+                      <a href={c.website_discovery_source_url} target="_blank" rel="noopener noreferrer">
+                        {c.website_discovery_source_url}
+                      </a>
+                    ) : null}
+                    {c.website_discovery_query && (
+                      <div style={{ color: '#64748b' }}>Q: {c.website_discovery_query}</div>
+                    )}
+                    {c.website_discovery_error && (
+                      <div style={{ color: '#b91c1c' }}>Err: {c.website_discovery_error}</div>
+                    )}
+                  </td>
+                  <td>
+                    {c.website_discovery_confidence != null
+                      ? `${Math.round(Number(c.website_discovery_confidence) * 100)}%`
+                      : '—'}
+                  </td>
+                  <td>
+                    <span className={`status-pill ${c.website_discovery_status === 'confirmed' ? 'ok' : c.website_discovery_status === 'failed' ? 'warn' : 'muted'}`}>
+                      {c.website_discovery_status || 'pending'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+
+        <div className="stage2-pagination">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={tavilyPage <= 1}
+            onClick={() => setTavilyPage((p) => Math.max(1, p - 1))}
+          >
+            Previous
+          </button>
+          <span>Page {tavilyPage} of {tavilyTotalPages}</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={tavilyPage >= tavilyTotalPages}
+            onClick={() => setTavilyPage((p) => Math.min(tavilyTotalPages, p + 1))}
+          >
+            Next
+          </button>
+        </div>
+
+        {tavilyLogs.length > 0 && (
+          <div style={{ marginTop: '1rem' }}>
+            <h3>Recent Tavily Search Logs</h3>
+            <div className="stage2-table-wrap">
+              <table className="stage2-table">
+                <thead>
+                  <tr>
+                    <th>Company</th>
+                    <th>Query</th>
+                    <th>Status</th>
+                    <th>Selected Domain</th>
+                    <th>Credits</th>
+                    <th>Error / Timestamp</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {tavilyLogs.slice(0, 8).map((l) => (
+                    <tr key={l.id}>
+                      <td>{l.company_name || `#${l.company_id}`}</td>
+                      <td style={{ fontSize: '0.78rem' }}>{l.search_query}</td>
+                      <td>{l.status}</td>
+                      <td>{l.selected_domain || '—'}</td>
+                      <td>{l.credits_consumed}</td>
+                      <td style={{ fontSize: '0.78rem' }}>
+                        {l.error_message ? <span style={{ color: '#b91c1c' }}>{l.error_message}</span> : l.searched_at}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="stage2-panel">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
+          <h2>Website Candidates (Manual Review)</h2>
           <select className="filter-select" value={candFilter} onChange={(e) => setCandFilter(e.target.value)}>
             <option value="needs_review">Needs Review</option>
             <option value="confirmed">Confirmed</option>
@@ -215,7 +545,14 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
               ) : websiteCandidates.map((wc) => (
                 <tr key={wc.id}>
                   <td>{wc.company_name}</td>
-                  <td><a href={wc.website_url} target="_blank" rel="noopener noreferrer">{wc.normalized_domain}</a></td>
+                  <td>
+                    <a href={wc.website_url} target="_blank" rel="noopener noreferrer">{wc.normalized_domain}</a>
+                    {wc.source_result_url && (
+                      <div style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                        Source: <a href={wc.source_result_url} target="_blank" rel="noopener noreferrer">{wc.source_result_url}</a>
+                      </div>
+                    )}
+                  </td>
                   <td>{wc.discovery_source}</td>
                   <td>{Math.round((wc.discovery_confidence || 0) * 100)}%</td>
                   <td><span className={`status-pill ${wc.verification_status === 'confirmed' ? 'ok' : 'warn'}`}>{wc.verification_status}</span></td>

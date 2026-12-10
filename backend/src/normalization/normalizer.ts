@@ -80,9 +80,17 @@ const LEGAL_SUFFIXES = new Set([
 
 const AGGREGATOR_DOMAINS = new Set([
   'facebook.com', 'fb.com', 'linkedin.com', 'instagram.com', 'twitter.com', 'x.com',
-  'youtube.com', 'yelp.com', 'yellowpages.com', 'yell.com', 'google.com', 'maps.google.com',
+  'youtube.com', 'tiktok.com', 'pinterest.com', 'reddit.com',
+  'yelp.com', 'yellowpages.com', 'yell.com', 'google.com', 'maps.google.com',
   'companieshouse.gov.uk', 'find-and-update.company-information.service.gov.uk',
-  'sec.gov', 'openstreetmap.org', 'wikipedia.org', 'linktr.ee', 'wixsite.com'
+  'company-information.service.gov.uk', 'gov.uk', 'sec.gov', 'openstreetmap.org',
+  'wikipedia.org', 'linktr.ee', 'wixsite.com',
+  'endole.co.uk', 'companieslist.co.uk', 'checkcompany.co.uk', 'companycheck.co.uk',
+  'pomanda.com', 'bizdb.co.uk', 'globaldatabase.com', 'dnb.com', 'bloomberg.com',
+  'crunchbase.com', 'zoominfo.com', 'apollo.io', 'rocketreach.co', 'opencorporates.com',
+  'trustpilot.com', 'glassdoor.com', 'glassdoor.co.uk', 'indeed.com', 'indeed.co.uk',
+  'tripadvisor.com', 'tripadvisor.co.uk', '192.com', 'thomsonlocal.com',
+  'freeindex.co.uk', 'scoot.co.uk', 'cylex-uk.co.uk', 'hotfrog.co.uk', 'bizstats.co.uk'
 ]);
 
 const ROLE_EMAIL_PREFIXES = new Set([

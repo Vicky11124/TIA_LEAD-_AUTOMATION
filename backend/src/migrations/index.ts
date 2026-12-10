@@ -1062,6 +1062,42 @@ export const MIGRATIONS: Migration[] = [
         );
       }
     }
+  },
+  {
+    version: 10,
+    name: '010_tavily_website_discovery',
+    up: async (db: Database) => {
+      await ensureColumn(db, 'businesses', 'website_discovery_query', 'TEXT');
+      await ensureColumn(db, 'businesses', 'website_discovery_source_url', 'TEXT');
+      await ensureColumn(db, 'businesses', 'website_discovery_error', 'TEXT');
+
+      await ensureColumn(db, 'website_candidates', 'search_query', 'TEXT');
+      await ensureColumn(db, 'website_candidates', 'source_result_url', 'TEXT');
+
+      await db.exec(`
+        CREATE TABLE IF NOT EXISTS website_discovery_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          company_id INTEGER,
+          search_provider TEXT NOT NULL DEFAULT 'tavily',
+          search_query TEXT NOT NULL,
+          search_depth TEXT NOT NULL DEFAULT 'basic',
+          status TEXT NOT NULL,
+          selected_website_url TEXT,
+          selected_domain TEXT,
+          source_result_url TEXT,
+          confidence_score REAL,
+          credits_consumed INTEGER NOT NULL DEFAULT 0,
+          error_message TEXT,
+          results_json TEXT,
+          searched_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY (company_id) REFERENCES businesses(id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_website_discovery_logs_company
+          ON website_discovery_logs(company_id, searched_at);
+        CREATE INDEX IF NOT EXISTS idx_website_discovery_logs_status
+          ON website_discovery_logs(status);
+      `);
+    }
   }
 ];
 

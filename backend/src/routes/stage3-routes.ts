@@ -1,11 +1,16 @@
 import { Router, Request, Response } from 'express';
 import { getDb } from '../db';
 import {
+  getTavilyDiscoveryStatus,
+  listTavilyDiscoveryCompanies,
+  listTavilyDiscoveryLogs,
   listWebsiteCandidates,
   previewWebsiteDiscovery,
   resolveWebsiteCandidate,
+  runTavilyWebsiteDiscovery,
   runWebsiteDiscovery
 } from '../discovery/website-discovery';
+import { testTavilyConnection } from '../discovery/tavily-search';
 import {
   cancelCrawlJob,
   listCrawlJobs,
@@ -78,6 +83,78 @@ export function createStage3Router(): Router {
       res.json(await resolveWebsiteCandidate(db, id, action, req.body?.reviewedBy || 'operator'));
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Failed to resolve website candidate' });
+    }
+  });
+
+  // ── Tavily Website Discovery ───────────────────────────────────────────────
+  router.get('/discovery/tavily/status', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const filter = typeof req.query.filter === 'string' ? req.query.filter : undefined;
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const pageSize = Math.min(50, Math.max(1, parseInt(String(req.query.pageSize || '15'), 10) || 15));
+      const [summary, companies, logs] = await Promise.all([
+        getTavilyDiscoveryStatus(db),
+        listTavilyDiscoveryCompanies(db, { filter, page, pageSize }),
+        listTavilyDiscoveryLogs(db, { page: 1, pageSize: 15 })
+      ]);
+      res.json({ summary, companies, logs });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load Tavily discovery status' });
+    }
+  });
+
+  router.post('/discovery/tavily/test', async (_req: Request, res: Response) => {
+    try {
+      const result = await testTavilyConnection();
+      res.json(result);
+    } catch (err: any) {
+      const msg = err?.message || 'Tavily connection test failed';
+      console.error(`[Tavily] Connection test error: ${msg}`);
+      res.status(/HTTP 401|HTTP 403|not configured/i.test(msg) ? 400 : 502).json({ ok: false, error: msg });
+    }
+  });
+
+  router.post('/discovery/tavily/run', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const { companyIds, limit, forceRetry, minConfidence } = req.body || {};
+      const result = await runTavilyWebsiteDiscovery(db, {
+        companyIds: Array.isArray(companyIds) ? companyIds.map(Number).filter(Boolean) : undefined,
+        limit: limit ? Math.min(50, Math.max(1, Number(limit))) : 10,
+        forceRetry: Boolean(forceRetry),
+        minConfidence: minConfidence !== undefined ? Number(minConfidence) : undefined
+      });
+      res.json({
+        ...result,
+        summary: await getTavilyDiscoveryStatus(db)
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Tavily discovery failed';
+      console.error(`[Tavily] Discovery batch error: ${msg}`);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  router.post('/discovery/tavily/retry-failed', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const { companyIds, limit, minConfidence } = req.body || {};
+      const result = await runTavilyWebsiteDiscovery(db, {
+        companyIds: Array.isArray(companyIds) ? companyIds.map(Number).filter(Boolean) : undefined,
+        limit: limit ? Math.min(50, Math.max(1, Number(limit))) : 10,
+        retryFailed: true,
+        forceRetry: true,
+        minConfidence: minConfidence !== undefined ? Number(minConfidence) : undefined
+      });
+      res.json({
+        ...result,
+        summary: await getTavilyDiscoveryStatus(db)
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Tavily retry failed';
+      console.error(`[Tavily] Retry error: ${msg}`);
+      res.status(400).json({ error: msg });
     }
   });
 

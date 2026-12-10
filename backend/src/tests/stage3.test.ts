@@ -11,10 +11,13 @@ import { initializeDb, closeDb } from '../db';
 import { app } from '../server';
 import { runSourceImport } from '../services/import-service';
 import {
+  getTavilyDiscoveryStatus,
   previewWebsiteDiscovery,
   resolveWebsiteCandidate,
+  runTavilyWebsiteDiscovery,
   runWebsiteDiscovery
 } from '../discovery/website-discovery';
+import { TavilyHttpPost, tavilySearch } from '../discovery/tavily-search';
 import {
   classifyEmail,
   extractContactsFromHtml,
@@ -451,6 +454,288 @@ test('Stage 3.5: Stage 3 APIs and safe import directory boundary work cleanly', 
     if (prevImportDir === undefined) delete process.env.ALLOWED_IMPORT_DIR;
     else process.env.ALLOWED_IMPORT_DIR = prevImportDir;
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Stage 3.6: Tavily website discovery handles 10 Companies House records, exclusions, rate limits, auth errors, dedup and UI APIs', async () => {
+  const sourceDb = path.resolve(__dirname, '..', '..', 'leads.db');
+  const tmpDir = makeTempDir('tia-tavily-');
+  const copyDb = path.join(tmpDir, 'leads_tavily.db');
+  fs.copyFileSync(sourceDb, copyDb);
+
+  const prevTavilyKey = process.env.TAVILY_API_KEY;
+  process.env.TAVILY_API_KEY = 'tvly-test-secret-value';
+
+  try {
+    // 1. Auth error handling (401 never exposes key) & 429 retry handling
+    await assert.rejects(
+      () =>
+        tavilySearch({
+          query: 'Acme UK',
+          retryDelayMs: 0,
+          httpPost: async () => {
+            const e: any = new Error('Unauthorized');
+            e.status = 401;
+            throw e;
+          }
+        }),
+      (err: any) => {
+        assert.match(err.message, /HTTP 401/);
+        assert.doesNotMatch(err.message, /tvly-test-secret-value/);
+        return true;
+      }
+    );
+
+    let rlAttempts = 0;
+    const retriedSearch = await tavilySearch({
+      query: 'Retry Test UK',
+      retryDelayMs: 0,
+      httpPost: async (_url, body, headers) => {
+        assert.equal(body.search_depth, 'basic');
+        assert.equal(body.max_results, 5);
+        assert.match(headers.Authorization, /^Bearer /);
+        rlAttempts++;
+        if (rlAttempts === 1) {
+          const e: any = new Error('Rate Limited');
+          e.status = 429;
+          throw e;
+        }
+        return {
+          status: 200,
+          data: {
+            results: [{ title: 'Retry Test UK', url: 'https://retrytest.co.uk', content: 'Official site', score: 0.9 }],
+            usage: { credits: 1 }
+          }
+        };
+      }
+    });
+    assert.equal(rlAttempts, 2);
+    assert.equal(retriedSearch.creditsConsumed, 1);
+
+    // 2. Import 10 Companies House UK records (missing websites, emails, phones) into isolated DB copy
+    const db = await initializeDb(copyDb);
+    const baselineCount = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM businesses'))!.c;
+    const chCsv = [
+      'CompanyName,CompanyNumber,CompanyStatus,RegAddress.AddressLine1,RegAddress.PostTown,RegAddress.PostCode,RegAddress.Country,SICCode.SicText_1',
+      '"THAMES LEGAL GROUP LTD","10000001","Active","1 Fleet St","London","EC4Y 1AA","United Kingdom","69102 - Solicitors"',
+      '"ALBION RETAIL VENTURES LTD","10000002","Active","2 Oxford St","Manchester","M1 1AE","United Kingdom","47110 - Retail"',
+      '"APEX ACCOUNTANCY PARTNERS LLP","10000003","Active","10 King St","Leeds","LS1 2HL","United Kingdom","69201 - Accounting"',
+      '"HARBOUR HOSPITALITY HOLDINGS LTD","10000004","Active","8 Pier Rd","Brighton","BN1 1EE","United Kingdom","55100 - Hotels"',
+      '"CROWN ESTATE AGENTS LTD","10000005","Active","14 High St","Bristol","BS1 2AW","United Kingdom","68310 - Real Estate"',
+      '"MERIDIAN FINTECH SOLUTIONS LTD","10000006","Active","20 Bishopsgate","London","EC2N 4AG","United Kingdom","64999 - Finance"',
+      '"NORTHSTAR CONSULTING GROUP LTD","10000007","Active","3 Grey St","Newcastle","NE1 6EE","United Kingdom","62020 - IT Consultancy"',
+      '"SOLENT MARINE SERVICES LTD","10000008","Active","4 Dock Rd","Southampton","SO14 2AQ","United Kingdom","43210 - Electrical"',
+      '"YORKSHIRE BAKERS DIRECTORIES ONLY LTD","10000009","Active","9 Market Sq","York","YO1 8AA","United Kingdom","56101 - Restaurants"',
+      '"SEVERN VALLEY TRANSIENT FAIL LTD","10000010","Active","7 Bridge St","Cardiff","CF10 1AA","United Kingdom","41201 - Construction"'
+    ].join('\n');
+
+    const chImp = await runSourceImport(db, { sourceCode: 'companies_house', rawContent: chCsv });
+    assert.equal(chImp.recordsImported, 10);
+    const companyIds = chImp.insertedCompanyIds;
+    assert.equal(companyIds.length, 10);
+
+    let transientFailedOnce = false;
+    const mockTavilyPost: TavilyHttpPost = async (_url, body) => {
+      const q = String(body.query || '').toLowerCase();
+      assert.equal(body.search_depth, 'basic');
+      assert.equal(body.max_results, 5);
+
+      if (q.includes('thames legal group')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://find-and-update.company-information.service.gov.uk/company/10000001', title: 'Companies House', content: 'Registry', score: 0.99 },
+              { url: 'https://uk.linkedin.com/company/thames-legal-group', title: 'LinkedIn', content: 'Social', score: 0.95 },
+              { url: 'https://www.thameslegalgroup.co.uk/', title: 'Thames Legal Group Ltd - Official Website London', content: 'Corporate solicitors London 10000001', score: 0.91 }
+            ]
+          }
+        };
+      }
+      if (q.includes('albion retail ventures')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://www.endole.co.uk/company/10000002', title: 'Endole', content: 'Directory', score: 0.9 },
+              { url: 'https://albionretailventures.co.uk', title: 'Albion Retail Ventures Ltd Manchester', content: 'Manchester retail group', score: 0.89 }
+            ]
+          }
+        };
+      }
+      if (q.includes('apex accountancy partners')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://apexaccountancypartners.co.uk/contact', title: 'Apex Accountancy Partners LLP Leeds', content: 'Leeds chartered accountants', score: 0.9 }
+            ]
+          }
+        };
+      }
+      if (q.includes('harbour hospitality holdings')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://www.tripadvisor.co.uk/harbour', title: 'Tripadvisor', content: 'Reviews', score: 0.95 },
+              { url: 'https://harbourhospitalityholdings.co.uk', title: 'Harbour Hospitality Holdings Brighton', content: 'Brighton boutique hotels', score: 0.88 }
+            ]
+          }
+        };
+      }
+      if (q.includes('crown estate agents')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://crownestateagents.co.uk', title: 'Crown Estate Agents Ltd Bristol', content: 'Residential property Bristol', score: 0.92 }
+            ]
+          }
+        };
+      }
+      if (q.includes('meridian fintech solutions')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://meridianfintechsolutions.co.uk', title: 'Meridian Fintech Solutions London', content: 'UK fintech platform', score: 0.9 }
+            ]
+          }
+        };
+      }
+      if (q.includes('northstar consulting group')) {
+        // Ambiguous: two different domains with similar weak overlap -> needs_review
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://northstar-digital.org', title: 'Northstar Digital', content: 'IT services', score: 0.65 },
+              { url: 'https://northstargroup-uk.net', title: 'Northstar UK', content: 'Advisory', score: 0.63 }
+            ]
+          }
+        };
+      }
+      if (q.includes('solent marine services')) {
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://www.trustpilot.com/review/solentmarine', title: 'Trustpilot', content: 'Reviews', score: 0.92 },
+              { url: 'https://solentmarineservices.co.uk', title: 'Solent Marine Services Southampton', content: 'Southampton marine electrical', score: 0.91 }
+            ]
+          }
+        };
+      }
+      if (q.includes('yorkshire bakers directories only')) {
+        // Only directory/social results returned -> rejected completely -> none_found
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://www.yell.com/biz/yorkshire-bakers', title: 'Yell Directory', content: 'Listing', score: 0.8 },
+              { url: 'https://www.facebook.com/yorkshirebakers', title: 'Facebook', content: 'Social page', score: 0.78 }
+            ]
+          }
+        };
+      }
+      if (q.includes('severn valley transient fail')) {
+        if (!transientFailedOnce) {
+          transientFailedOnce = true;
+          const e: any = new Error('Simulated 503 Gateway Unavailable');
+          e.status = 503;
+          throw e;
+        }
+        return {
+          data: {
+            usage: { credits: 1 },
+            results: [
+              { url: 'https://severnvalleyconstruction.co.uk', title: 'Severn Valley Construction Cardiff', content: 'Building Cardiff', score: 0.87 }
+            ]
+          }
+        };
+      }
+      return { data: { usage: { credits: 1 }, results: [] } };
+    };
+
+    const batchRes = await runTavilyWebsiteDiscovery(db, {
+      companyIds,
+      limit: 10,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      httpPost: mockTavilyPost
+    });
+
+    assert.equal(batchRes.processed, 10);
+    assert.equal(batchRes.confirmed, 7);
+    assert.equal(batchRes.needsReview, 1);
+    assert.equal(batchRes.noneFound, 1);
+    assert.equal(batchRes.failed, 1);
+    assert.equal(batchRes.creditsConsumed, 9); // 10th failed on 1st attempt -> 0 credits recorded
+
+    // Verify aggregator/social rejection: 0 aggregator domains stored in website_candidates
+    const badCands = await db.get<{ c: number }>(
+      `SELECT COUNT(*) as c FROM website_candidates WHERE normalized_domain IN ('linkedin.com', 'uk.linkedin.com', 'endole.co.uk', 'yell.com', 'facebook.com', 'trustpilot.com', 'find-and-update.company-information.service.gov.uk')`
+    );
+    assert.equal(badCands?.c, 0);
+
+    // Duplicate prevention: re-running same 10 companies skips all 7 already confirmed!
+    const repeatRes = await runTavilyWebsiteDiscovery(db, {
+      companyIds,
+      limit: 10,
+      maxRetries: 0,
+      retryDelayMs: 0,
+      httpPost: mockTavilyPost
+    });
+    assert.equal(repeatRes.skippedConfirmed, 7);
+
+    // Retry failed searches recovers company #10 cleanly
+    const retryRes = await runTavilyWebsiteDiscovery(db, {
+      retryFailed: true,
+      forceRetry: true,
+      limit: 10,
+      retryDelayMs: 0,
+      httpPost: mockTavilyPost
+    });
+    assert.ok(retryRes.processed >= 1);
+
+    // Manual approval of Northstar review candidate confirms website
+    const reviewCands = await db.all<any[]>(
+      `SELECT id FROM website_candidates WHERE company_id = ? AND verification_status = 'needs_review'`,
+      [companyIds[6]]
+    );
+    assert.ok(reviewCands.length >= 2);
+    await resolveWebsiteCandidate(db, reviewCands[0].id, 'approve', 'operator-test');
+    const northstar = await db.get<any>(`SELECT website, website_discovery_status FROM businesses WHERE id = ?`, [companyIds[6]]);
+    assert.equal(northstar.website_discovery_status, 'confirmed');
+    assert.ok(northstar.website);
+
+    // Summary stats & Express endpoints check (never exposing TAVILY_API_KEY)
+    const summary = await getTavilyDiscoveryStatus(db);
+    assert.equal(summary.apiKeyConfigured, true);
+    assert.ok(summary.tavilyCreditsConsumed >= 9);
+    assert.ok(summary.websitesFound >= 7);
+
+    const srv = http.createServer(app);
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as any).port;
+    try {
+      const stRes = await fetch(`http://127.0.0.1:${port}/api/discovery/tavily/status?filter=companies_house_pending&page=1`);
+      assert.equal(stRes.status, 200);
+      const stText = await stRes.text();
+      assert.doesNotMatch(stText, /tvly-test-secret-value/);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+
+    // Existing 834 businesses intact (total = baseline + 10 Companies House records)
+    const afterTotal = (await db.get<{ c: number }>('SELECT COUNT(*) as c FROM businesses'))!.c;
+    assert.equal(afterTotal, baselineCount + 10);
+  } finally {
+    if (prevTavilyKey === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = prevTavilyKey;
     await closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

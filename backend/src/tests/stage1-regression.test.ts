@@ -36,10 +36,10 @@ test('Stage 1.1: Fresh database enables WAL mode and applies versioned migration
     const db = await initializeDb(dbPath);
     const status = await getDbStatus();
     assert.equal(status.journal_mode.toLowerCase(), 'wal');
-    assert.ok(status.migrations.length >= 9);
+    assert.ok(status.migrations.length >= 10);
     assert.deepEqual(
       status.migrations.map((m) => m.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9]
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     );
 
     // Idempotency check
@@ -65,7 +65,8 @@ test('Stage 1.1: Fresh database enables WAL mode and applies versioned migration
       'ai_usage_logs',
       'export_jobs',
       'suppression_records',
-      'budget_settings'
+      'budget_settings',
+      'website_discovery_logs'
     ]) {
       assert.ok(tableNames.has(expected), `Expected table ${expected} to exist`);
     }

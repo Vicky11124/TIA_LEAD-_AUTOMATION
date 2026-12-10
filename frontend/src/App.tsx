@@ -56,20 +56,24 @@ function App() {
   const [sortBy, setSortBy] = useState('lead_score');
   const [filterEmail, setFilterEmail] = useState(false);
   const [filterWebsite, setFilterWebsite] = useState(false);
+  const [apiNotice, setApiNotice] = useState<string | null>(null);
 
   const loadBusinesses = useCallback(async () => {
     try {
-      if (searchText) {
-        const response = await axios.get(`/api/businesses/search?q=${encodeURIComponent(searchText)}`);
-        setBusinesses(response.data);
-      } else {
-        const response = await axios.get(
-          `/api/businesses?sortBy=${sortBy}&filterEmail=${filterEmail}&filterWebsite=${filterWebsite}`
-        );
-        setBusinesses(response.data);
-      }
-    } catch (error) {
+      const response = searchText
+        ? await axios.get(`/api/businesses/search?q=${encodeURIComponent(searchText)}`)
+        : await axios.get(
+            `/api/businesses?sortBy=${sortBy}&filterEmail=${filterEmail}&filterWebsite=${filterWebsite}`
+          );
+      setBusinesses(Array.isArray(response.data) ? response.data : []);
+      setApiNotice(null);
+    } catch (error: any) {
       console.error('Failed to load businesses:', error);
+      setBusinesses([]);
+      setApiNotice(
+        error?.message ||
+          'Backend API is not connected on this host. Run the Node.js backend locally or set REACT_APP_API_URL.'
+      );
     }
   }, [searchText, sortBy, filterEmail, filterWebsite]);
 
@@ -79,20 +83,33 @@ function App() {
   }, [loadBusinesses]);
 
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${protocol}//${window.location.host}`);
-    ws.onmessage = (event) => {
-      const data: ScraperProgress = JSON.parse(event.data);
-      setProgress(data);
-      if (data.type === 'complete') {
-        setIsScraping(false);
-        loadBusinessesRef.current();
-      } else if (data.type === 'error') {
-        setIsScraping(false);
-      }
+    const apiBase = (process.env.REACT_APP_API_URL || '').trim().replace(/\/+$/, '');
+    if (!apiBase && window.location.hostname.endsWith('.vercel.app')) {
+      return;
+    }
+    const wsBase = apiBase
+      ? apiBase.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+      : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(wsBase);
+      ws.onmessage = (event) => {
+        const data: ScraperProgress = JSON.parse(event.data);
+        setProgress(data);
+        if (data.type === 'complete') {
+          setIsScraping(false);
+          loadBusinessesRef.current();
+        } else if (data.type === 'error') {
+          setIsScraping(false);
+        }
+      };
+      ws.onerror = () => console.error('WebSocket error');
+    } catch {
+      // Ignore WebSocket errors when backend WS endpoint is unavailable
+    }
+    return () => {
+      if (ws) ws.close();
     };
-    ws.onerror = () => console.error('WebSocket error');
-    return () => ws.close();
   }, []);
 
   useEffect(() => {
@@ -218,6 +235,12 @@ function App() {
               Automation &amp; Overture
             </button>
           </div>
+
+          {apiNotice && (
+            <div className="stage2-error" style={{ marginBottom: '1rem' }}>
+              <strong>Backend API Not Connected:</strong> {apiNotice}
+            </div>
+          )}
 
           {activeTab === 'sources' && <SourcesImportPanel onImportComplete={loadBusinesses} />}
           {activeTab === 'crawl' && <Stage3CrawlPanel onDataChanged={loadBusinesses} />}

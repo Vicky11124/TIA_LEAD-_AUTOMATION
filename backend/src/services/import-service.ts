@@ -4,7 +4,7 @@ import { OpenStreetMapConnector } from '../connectors/openstreetmap';
 import { SecEdgarConnector } from '../connectors/sec-edgar';
 import { WebsiteSeedConnector } from '../connectors/website-seed';
 import { DuckDbQueryExecutor, OverturePlacesConnector, resolveOvertureCategoriesForIndustry } from '../connectors/overture-places';
-import { ConnectorCandidate, ConnectorMetadata, SourceConnector } from '../connectors/types';
+import { ConnectorCandidate, ConnectorImportOptions, ConnectorMetadata, SourceConnector } from '../connectors/types';
 import { withDbTransaction } from '../db';
 import { ingestCandidate, NormalizedPreviewRecord, previewCandidate } from '../normalization/deduplicator';
 import { normalizeCountry } from '../normalization/normalizer';
@@ -103,6 +103,9 @@ export interface PreviewImportRequest {
   categories?: string[];
   queryExecutor?: DuckDbQueryExecutor;
   httpGet?: (url: string, headers?: Record<string, string>) => Promise<any>;
+  apiQuery?: ConnectorImportOptions['apiQuery'];
+  apiDelayMs?: number;
+  retryDelayMs?: number;
 }
 
 export async function previewSourceImport(
@@ -129,13 +132,17 @@ export async function previewSourceImport(
     filePath: req.filePath,
     rawContent: req.rawContent,
     countryFilter: req.countryFilter,
+    industryFilter: req.industryFilter,
     cursor: req.cursor,
     limit,
     stacCatalogUrl: req.stacCatalogUrl,
     releaseId: req.releaseId,
     categories: resolvedCategories,
     queryExecutor: req.queryExecutor,
-    httpGet: req.httpGet
+    httpGet: req.httpGet,
+    apiQuery: req.apiQuery,
+    apiDelayMs: req.apiDelayMs,
+    retryDelayMs: req.retryDelayMs
   });
 
   const items: NormalizedPreviewRecord[] = [];
@@ -169,6 +176,9 @@ export interface RunImportRequest {
   categories?: string[];
   queryExecutor?: DuckDbQueryExecutor;
   httpGet?: (url: string, headers?: Record<string, string>) => Promise<any>;
+  apiQuery?: ConnectorImportOptions['apiQuery'];
+  apiDelayMs?: number;
+  retryDelayMs?: number;
 }
 
 export async function runSourceImport(db: Database, req: RunImportRequest) {
@@ -218,6 +228,7 @@ export async function runSourceImport(db: Database, req: RunImportRequest) {
       filePath: req.filePath,
       rawContent: req.rawContent,
       countryFilter: req.countryFilter,
+      industryFilter: req.industryFilter,
       cursor: req.cursor,
       limit: req.limit && req.limit > 0 ? req.limit : 1000,
       batchSize: Math.min(500, Math.max(10, req.batchSize || 200)),
@@ -226,6 +237,9 @@ export async function runSourceImport(db: Database, req: RunImportRequest) {
       categories: resolvedCategories,
       queryExecutor: req.queryExecutor,
       httpGet: req.httpGet,
+      apiQuery: req.apiQuery,
+      apiDelayMs: req.apiDelayMs,
+      retryDelayMs: req.retryDelayMs,
       onBatch: async (candidates: ConnectorCandidate[], nextCursor?: string) => {
         await withDbTransaction(db, async () => {
           for (const cand of candidates) {

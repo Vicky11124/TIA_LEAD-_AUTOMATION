@@ -10,6 +10,11 @@ process.env.SKIP_AUTO_START = 'true';
 import { initializeDb, closeDb } from '../db';
 import { app } from '../server';
 import {
+  CompaniesHouseConnector,
+  buildCompaniesHouseAuthHeader,
+  companiesHouseApiGet
+} from '../connectors/companies-house';
+import {
   buildOvertureDuckDbQuery,
   discoverLatestOvertureRelease
 } from '../connectors/overture-places';
@@ -448,19 +453,25 @@ test('Automation.4: Automation API endpoints work and daily CSV snapshot updates
     assert.ok([200, 204].includes(preflightRes.status));
     assert.ok(preflightRes.headers.get('access-control-allow-origin'));
 
-    for (const srcCode of ['companies_house', 'openstreetmap', 'sec_edgar', 'official_website_seed']) {
-      const crRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/${srcCode}/check-release`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{}'
-      });
-      assert.equal(crRes.status, 200);
-      const crJson: any = await crRes.json();
-      assert.equal(crJson.sourceCode, srcCode);
-      assert.equal(crJson.hasUpdate, false);
-      assert.equal(crJson.status, 'no_feed_configured');
-      assert.ok(crJson.note && crJson.note.length > 0);
-      assert.ok(crJson.checkedAt);
+    const prevChKey = process.env.COMPANIES_HOUSE_API_KEY;
+    delete process.env.COMPANIES_HOUSE_API_KEY;
+    try {
+      for (const srcCode of ['companies_house', 'openstreetmap', 'sec_edgar', 'official_website_seed']) {
+        const crRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/${srcCode}/check-release`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        assert.equal(crRes.status, 200);
+        const crJson: any = await crRes.json();
+        assert.equal(crJson.sourceCode, srcCode);
+        assert.equal(crJson.hasUpdate, false);
+        assert.equal(crJson.status, srcCode === 'companies_house' ? 'no_api_key' : 'no_feed_configured');
+        assert.ok(crJson.note && crJson.note.length > 0);
+        assert.ok(crJson.checkedAt);
+      }
+    } finally {
+      if (prevChKey !== undefined) process.env.COMPANIES_HOUSE_API_KEY = prevChKey;
     }
 
     const notFoundRes = await fetch(`http://127.0.0.1:${port}/api/automation/schedules/unknown_source/check-release`, {
@@ -495,6 +506,206 @@ test('Automation.4: Automation API endpoints work and daily CSV snapshot updates
     assert.equal(afterSettings.is_enabled, 0);
   } finally {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
+    await closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Automation.5: Companies House API connector supports Basic auth, retries, incremental pagination, checkpoints and dedup', async () => {
+  const sourceDb = path.resolve(__dirname, '..', '..', 'leads.db');
+  const tmpDir = makeTempDir('tia-auto-ch-');
+  const copyDb = path.join(tmpDir, 'leads_ch5.db');
+  fs.copyFileSync(sourceDb, copyDb);
+
+  const prevKey = process.env.COMPANIES_HOUSE_API_KEY;
+  process.env.COMPANIES_HOUSE_API_KEY = 'ch-test-secret-key';
+
+  try {
+    // 1. Auth header & error redaction + transient retry handling
+    assert.equal(
+      buildCompaniesHouseAuthHeader('ch-test-secret-key'),
+      `Basic ${Buffer.from('ch-test-secret-key:').toString('base64')}`
+    );
+
+    let retryCount = 0;
+    const retriedRes = await companiesHouseApiGet('https://api.company-information.service.gov.uk/advanced-search/companies', {
+      retryDelayMs: 0,
+      httpGet: async () => {
+        retryCount++;
+        if (retryCount === 1) {
+          const e: any = new Error('Too Many Requests');
+          e.status = 429;
+          throw e;
+        }
+        return { hits: 1, items: [] };
+      }
+    });
+    assert.equal(retryCount, 2);
+    assert.equal(retriedRes.data.hits, 1);
+
+    await assert.rejects(
+      () =>
+        companiesHouseApiGet('https://api.company-information.service.gov.uk/advanced-search/companies', {
+          httpGet: async () => {
+            const e: any = new Error('Unauthorized');
+            e.status = 401;
+            throw e;
+          }
+        }),
+      (err: any) => {
+        assert.match(err.message, /HTTP 401/);
+        assert.doesNotMatch(err.message, /ch-test-secret-key/);
+        return true;
+      }
+    );
+
+    // 2. Paginated /advanced-search/companies fetch with industry SIC mapping & no fabricated emails/phones
+    const mockCatalog = [
+      {
+        company_number: '11223344',
+        company_name: 'FLEET SOLICITORS LLP',
+        company_status: 'active',
+        company_type: 'llp',
+        date_of_creation: '2026-10-01',
+        sic_codes: ['69102'],
+        registered_office_address: {
+          address_line_1: '10 Temple Avenue',
+          locality: 'London',
+          postal_code: 'EC4Y 0HA',
+          country: 'United Kingdom'
+        }
+      },
+      {
+        company_number: '22334455',
+        company_name: 'THAMES CHAMBERS LTD',
+        company_status: 'active',
+        company_type: 'ltd',
+        date_of_creation: '2026-09-15',
+        sic_codes: ['69101'],
+        registered_office_address: {
+          address_line_1: '5 Chancery Lane',
+          locality: 'London',
+          postal_code: 'WC2A 1LG',
+          country: 'United Kingdom'
+        }
+      },
+      {
+        company_number: '33445566',
+        company_name: 'MIDLANDS LEGAL GROUP LTD',
+        company_status: 'active',
+        company_type: 'ltd',
+        date_of_creation: '2026-08-20',
+        sic_codes: ['69109'],
+        registered_office_address: {
+          address_line_1: '1 Colmore Row',
+          locality: 'Birmingham',
+          postal_code: 'B3 2BJ',
+          country: 'United Kingdom'
+        }
+      }
+    ];
+
+    const capturedAuthHeaders: string[] = [];
+    const mockChHttpGet = async (url: string, headers?: Record<string, string>) => {
+      if (headers?.Authorization) capturedAuthHeaders.push(headers.Authorization);
+      const u = new URL(url);
+      const startIndex = Number(u.searchParams.get('start_index') || '0');
+      const size = Number(u.searchParams.get('size') || '25');
+      assert.match(u.pathname, /\/advanced-search\/companies/);
+      assert.equal(u.searchParams.get('company_status'), 'active');
+      if (u.searchParams.get('sic_codes')) {
+        assert.match(String(u.searchParams.get('sic_codes')), /69102/);
+      }
+      return {
+        hits: mockCatalog.length,
+        items: mockCatalog.slice(startIndex, startIndex + size)
+      };
+    };
+
+    const ch = new CompaniesHouseConnector();
+    const pageOne = await ch.fetchBatch({
+      industryFilter: 'law_firms',
+      cursor: '0',
+      limit: 2,
+      batchSize: 1,
+      apiDelayMs: 0,
+      httpGet: mockChHttpGet
+    });
+    assert.equal(pageOne.candidates.length, 2);
+    assert.equal(pageOne.nextCursor, '2');
+    assert.equal(pageOne.hasMore, true);
+    assert.equal(pageOne.candidates[0].email, undefined);
+    assert.equal(pageOne.candidates[0].phone, undefined);
+    assert.equal(pageOne.candidates[0].addressType, 'registered_office');
+    assert.match(capturedAuthHeaders[0], /^Basic /);
+
+    // 3. Scheduler Check Release reports API status + checkpoint & pipeline saves incremental checkpoint
+    const db = await initializeDb(copyDb);
+    await db.run(`UPDATE source_schedules SET industry_filter = 'law_firms' WHERE source_code = 'companies_house'`);
+    const chSchedule = await db.get<any>(`SELECT * FROM source_schedules WHERE source_code = 'companies_house'`);
+    assert.equal(chSchedule.is_enabled, 0);
+    assert.equal(chSchedule.dry_run, 1);
+
+    const releaseStatus = await checkSourceReleaseStatus(db, 'companies_house', { httpGet: mockChHttpGet });
+    assert.equal(releaseStatus.status, 'update_available');
+    assert.equal(releaseStatus.hasUpdate, true);
+    assert.equal((releaseStatus.details as any).apiConfigured, true);
+    assert.equal((releaseStatus.details as any).totalHits, 3);
+    assert.equal((releaseStatus.details as any).checkpoint, '0');
+
+    // Run 2-record batch through full pipeline (imports first 2, saves cursor='2')
+    const run1: any = await runEndToEndPipeline(db, {
+      scheduleId: chSchedule.id,
+      sourceCode: 'companies_house',
+      industryFilter: 'law_firms',
+      limit: 2,
+      dryRun: false,
+      autoCrawl: false,
+      autoQualify: true,
+      apiDelayMs: 0,
+      httpGet: mockChHttpGet
+    });
+    assert.equal(run1.status, 'completed');
+    assert.equal(run1.records_inserted, 2);
+    assert.equal(run1.qualified_count, 0); // Must NOT qualify without email/phone
+
+    const schedAfterRun1 = await db.get<any>(`SELECT config_json FROM source_schedules WHERE id = ?`, [chSchedule.id]);
+    assert.equal(JSON.parse(schedAfterRun1.config_json).apiCursor, '2');
+
+    // Second run resumes at checkpoint '2' and ingests ONLY the 3rd company, wrapping checkpoint back to '0'
+    const run2: any = await runEndToEndPipeline(db, {
+      scheduleId: chSchedule.id,
+      sourceCode: 'companies_house',
+      industryFilter: 'law_firms',
+      limit: 2,
+      dryRun: false,
+      autoCrawl: false,
+      autoQualify: true,
+      apiDelayMs: 0,
+      forceImport: true,
+      httpGet: mockChHttpGet
+    });
+    assert.equal(run2.status, 'completed');
+    assert.equal(run2.records_discovered, 1);
+    assert.equal(run2.records_inserted, 1);
+    const schedAfterRun2 = await db.get<any>(`SELECT config_json FROM source_schedules WHERE id = ?`, [chSchedule.id]);
+    assert.equal(JSON.parse(schedAfterRun2.config_json).apiCursor, '0');
+
+    // Duplicate prevention: re-running from start_index='0' skips identical records via record_hash
+    const dupRes = await runSourceImport(db, {
+      sourceCode: 'companies_house',
+      industryFilter: 'law_firms',
+      cursor: '0',
+      limit: 3,
+      apiDelayMs: 0,
+      apiQuery: { mode: 'advanced' },
+      httpGet: mockChHttpGet
+    });
+    assert.equal(dupRes.recordsImported, 0);
+    assert.equal(dupRes.recordsSkipped, 3);
+  } finally {
+    if (prevKey === undefined) delete process.env.COMPANIES_HOUSE_API_KEY;
+    else process.env.COMPANIES_HOUSE_API_KEY = prevKey;
     await closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

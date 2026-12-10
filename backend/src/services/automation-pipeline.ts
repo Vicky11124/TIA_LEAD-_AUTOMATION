@@ -8,6 +8,7 @@ import {
   OvertureReleaseInfo
 } from '../connectors/overture-places';
 import { previewSourceImport, runSourceImport } from './import-service';
+import { ConnectorImportOptions } from '../connectors/types';
 import { PublicWebsiteSearchProvider, runWebsiteDiscovery } from '../discovery/website-discovery';
 import { CrawlerConfig, HttpFetcher, startCrawlJob } from '../crawler/controlled-crawler';
 import { createJob, pauseJob, resumeJob, cancelJob, runJobWorkerUntilIdle } from './job-queue';
@@ -29,6 +30,10 @@ export interface EndToEndPipelineOptions {
   categories?: string[];
   httpGet?: (url: string, headers?: Record<string, string>) => Promise<any>;
   queryExecutor?: DuckDbQueryExecutor;
+  cursor?: string;
+  apiQuery?: ConnectorImportOptions['apiQuery'];
+  apiDelayMs?: number;
+  retryDelayMs?: number;
   websiteSearchProvider?: PublicWebsiteSearchProvider;
   httpFetcher?: HttpFetcher;
   crawlerConfig?: Partial<CrawlerConfig>;
@@ -84,6 +89,31 @@ export async function runEndToEndPipeline(
     }
   }
 
+  let effectiveCursor = options.cursor;
+  let effectiveApiQuery = options.apiQuery;
+  let chScheduleRow: any = null;
+  if (options.sourceCode === 'companies_house' && !options.filePath && !options.rawContent) {
+    chScheduleRow = options.scheduleId
+      ? await db.get<any>(`SELECT * FROM source_schedules WHERE id = ?`, [options.scheduleId])
+      : await db.get<any>(`SELECT * FROM source_schedules WHERE source_code = 'companies_house'`);
+    let chCfg: Record<string, any> = {};
+    try {
+      chCfg = chScheduleRow?.config_json ? JSON.parse(chScheduleRow.config_json) : {};
+    } catch {
+      chCfg = {};
+    }
+    if (!effectiveCursor && chCfg.apiCursor) {
+      effectiveCursor = String(chCfg.apiCursor);
+    }
+    if (!effectiveApiQuery) {
+      effectiveApiQuery = {
+        mode: 'advanced',
+        sicCodes: Array.isArray(chCfg.sicCodes) ? chCfg.sicCodes : undefined,
+        incorporatedFrom: chCfg.incorporatedFrom || undefined
+      };
+    }
+  }
+
   // Strict zero-write dry-run: perform preview in memory with NO writes to leads.db or exports
   if (effectiveDryRun) {
     const preview = await previewSourceImport(db, {
@@ -92,12 +122,16 @@ export async function runEndToEndPipeline(
       rawContent: options.rawContent,
       countryFilter: options.countryFilter,
       industryFilter: options.industryFilter,
+      cursor: effectiveCursor,
       limit: Math.min(100, options.limit || 25),
       stacCatalogUrl: options.stacCatalogUrl,
       releaseId,
       categories: options.categories,
       queryExecutor: options.queryExecutor,
-      httpGet: options.httpGet
+      httpGet: options.httpGet,
+      apiQuery: effectiveApiQuery,
+      apiDelayMs: options.apiDelayMs,
+      retryDelayMs: options.retryDelayMs
     });
 
     return {
@@ -162,12 +196,16 @@ export async function runEndToEndPipeline(
       rawContent: options.rawContent,
       countryFilter: options.countryFilter,
       industryFilter: options.industryFilter,
+      cursor: effectiveCursor,
       limit: options.limit || 100,
       stacCatalogUrl: options.stacCatalogUrl,
       releaseId,
       categories: options.categories,
       queryExecutor: options.queryExecutor,
-      httpGet: options.httpGet
+      httpGet: options.httpGet,
+      apiQuery: effectiveApiQuery,
+      apiDelayMs: options.apiDelayMs,
+      retryDelayMs: options.retryDelayMs
     });
     trackedImportId = importRes.importId;
     insertedCompanyIds = importRes.insertedCompanyIds || [];
@@ -314,6 +352,22 @@ export async function runEndToEndPipeline(
       await db.run(
         `UPDATE source_schedules SET last_successful_run_at = CURRENT_TIMESTAMP, last_status = 'completed', last_error = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [options.scheduleId]
+      );
+    }
+
+    // Persist incremental API pagination checkpoint for Companies House API sweeps
+    if (options.sourceCode === 'companies_house' && !options.filePath && !options.rawContent && chScheduleRow) {
+      let nextCfg: Record<string, any> = {};
+      try {
+        nextCfg = chScheduleRow.config_json ? JSON.parse(chScheduleRow.config_json) : {};
+      } catch {
+        nextCfg = {};
+      }
+      nextCfg.apiCursor = importRes.hasMore ? String(importRes.nextCursor || '0') : '0';
+      nextCfg.lastCheckpointAt = new Date().toISOString();
+      await db.run(
+        `UPDATE source_schedules SET config_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        [JSON.stringify(nextCfg), chScheduleRow.id]
       );
     }
 

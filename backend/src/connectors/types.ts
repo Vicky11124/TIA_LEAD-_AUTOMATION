@@ -27,9 +27,15 @@ export interface ConnectorImportOptions {
     query?: string;
     cik?: string;
     countryCode?: string;
+    mode?: 'basic' | 'advanced';
+    sicCodes?: string[];
+    companyStatus?: string;
+    incorporatedFrom?: string;
+    incorporatedTo?: string;
   };
   httpGet?: (url: string, headers?: Record<string, string>) => Promise<any>;
   countryFilter?: string;
+  industryFilter?: string;
   cursor?: string;
   limit?: number;
   batchSize?: number;

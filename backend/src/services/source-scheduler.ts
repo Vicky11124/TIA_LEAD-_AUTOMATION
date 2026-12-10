@@ -7,6 +7,10 @@ import {
   discoverLatestOvertureRelease
 } from '../connectors/overture-places';
 import {
+  getCompaniesHouseApiKey,
+  probeCompaniesHouseApiFeed
+} from '../connectors/companies-house';
+import {
   EndToEndPipelineOptions,
   listPipelineRuns,
   runEndToEndPipeline
@@ -133,16 +137,23 @@ export async function updateSourceSchedule(
 export async function checkSourceReleaseStatus(
   db: Database,
   sourceCode: string,
-  options: { stacCatalogUrl?: string; httpGet?: (url: string) => Promise<any> } = {}
+  options: { stacCatalogUrl?: string; httpGet?: (url: string, headers?: Record<string, string>) => Promise<any> } = {}
 ) {
   const sched = await db.get<any>(`SELECT * FROM source_schedules WHERE source_code = ?`, [sourceCode]);
   if (!sched) throw new Error(`Schedule for source "${sourceCode}" not found`);
 
   let latestReleaseId: string | null = null;
   let hasUpdate = false;
-  let status: 'update_available' | 'up_to_date' | 'no_feed_configured' = 'no_feed_configured';
+  let status: 'update_available' | 'up_to_date' | 'no_feed_configured' | 'no_api_key' = 'no_feed_configured';
   let note = '';
   let details: Record<string, unknown> = {};
+
+  let cfg: Record<string, any> = {};
+  try {
+    cfg = sched.config_json ? JSON.parse(sched.config_json) : {};
+  } catch {
+    cfg = {};
+  }
 
   if (sourceCode === 'overture_places') {
     const info = await discoverLatestOvertureRelease({
@@ -158,29 +169,65 @@ export async function checkSourceReleaseStatus(
       ? `New Overture STAC release ${info.releaseId} available.`
       : `Already up to date on Overture release ${info.releaseId}.`;
     details = { ...info, note };
-  } else {
-    let cfg: Record<string, any> = {};
-    try {
-      cfg = sched.config_json ? JSON.parse(sched.config_json) : {};
-    } catch {
-      cfg = {};
-    }
-    if (cfg.filePath && fs.existsSync(cfg.filePath)) {
-      const stat = fs.statSync(cfg.filePath);
-      latestReleaseId = `file:${stat.size}:${Math.floor(stat.mtimeMs)}`;
-      hasUpdate = !sched.last_release_id || sched.last_release_id !== latestReleaseId;
-      status = hasUpdate ? 'update_available' : 'up_to_date';
-      note = hasUpdate
-        ? `Updated local source file detected (${stat.size} bytes).`
-        : 'Configured source file has not changed since last import.';
-      details = { filePath: path.basename(String(cfg.filePath)), sizeBytes: stat.size, mtime: stat.mtime.toISOString(), note };
-    } else {
+  } else if (cfg.filePath && fs.existsSync(cfg.filePath)) {
+    const stat = fs.statSync(cfg.filePath);
+    latestReleaseId = `file:${stat.size}:${Math.floor(stat.mtimeMs)}`;
+    hasUpdate = !sched.last_release_id || sched.last_release_id !== latestReleaseId;
+    status = hasUpdate ? 'update_available' : 'up_to_date';
+    note = hasUpdate
+      ? `Updated local source file detected (${stat.size} bytes).`
+      : 'Configured source file has not changed since last import.';
+    details = { filePath: path.basename(String(cfg.filePath)), sizeBytes: stat.size, mtime: stat.mtime.toISOString(), note };
+  } else if (sourceCode === 'companies_house') {
+    const apiKey = getCompaniesHouseApiKey();
+    const checkpointCursor = String(cfg.apiCursor || '0');
+    if (!apiKey && !options.httpGet) {
       latestReleaseId = sched.last_release_id || null;
       hasUpdate = false;
-      status = 'no_feed_configured';
-      note = 'No configured local file path or remote release feed for automatic polling.';
-      details = { note };
+      status = 'no_api_key';
+      note = 'COMPANIES_HOUSE_API_KEY is not configured and no Bulk CSV/ZIP file is set. Add COMPANIES_HOUSE_API_KEY in environment variables to enable official Companies House API polling.';
+      details = {
+        mode: 'api',
+        apiConfigured: false,
+        checkpoint: checkpointCursor,
+        incorporatedFrom: cfg.incorporatedFrom || null,
+        note
+      };
+    } else {
+      const probe = await probeCompaniesHouseApiFeed({
+        industryFilter: sched.industry_filter || undefined,
+        sicCodes: Array.isArray(cfg.sicCodes) ? cfg.sicCodes : undefined,
+        incorporatedFrom: cfg.incorporatedFrom || undefined,
+        httpGet: options.httpGet
+      });
+      const sicTag = probe.sicCodes.length > 0 ? probe.sicCodes.slice(0, 3).join('-') : 'all';
+      latestReleaseId = `ch-api:${sicTag}:${probe.totalHits}:${probe.latestCompanyNumber || probe.latestDateOfCreation || '0'}`;
+      hasUpdate = Number(checkpointCursor) > 0 || !sched.last_release_id || sched.last_release_id !== latestReleaseId;
+      status = hasUpdate ? 'update_available' : 'up_to_date';
+      note = Number(checkpointCursor) > 0
+        ? `Companies House API ready (${probe.totalHits} active matches; resume checkpoint start_index=${checkpointCursor}).`
+        : hasUpdate
+          ? `Companies House API ready (${probe.totalHits} active matches; checkpoint=${checkpointCursor}).`
+          : `Companies House API up to date (${probe.totalHits} active matches; checkpoint=${checkpointCursor}).`;
+      details = {
+        mode: 'api',
+        apiConfigured: true,
+        totalHits: probe.totalHits,
+        sicCodes: probe.sicCodes,
+        checkpoint: checkpointCursor,
+        incorporatedFrom: cfg.incorporatedFrom || null,
+        latestCompanyNumber: probe.latestCompanyNumber,
+        latestDateOfCreation: probe.latestDateOfCreation,
+        rateLimitRemaining: probe.rateLimitRemaining ?? null,
+        note
+      };
     }
+  } else {
+    latestReleaseId = sched.last_release_id || null;
+    hasUpdate = false;
+    status = 'no_feed_configured';
+    note = 'No configured local file path or remote release feed for automatic polling.';
+    details = { note };
   }
 
   const checkedAt = new Date().toISOString();
@@ -286,6 +333,10 @@ export async function tickScheduler(
       rawContent: options.rawContent,
       countryFilter: sched.country_filter || undefined,
       industryFilter: sched.industry_filter || undefined,
+      cursor: cfg.apiCursor ? String(cfg.apiCursor) : undefined,
+      apiQuery: sched.source_code === 'companies_house' && !options.filePath && !cfg.filePath
+        ? { mode: 'advanced', sicCodes: cfg.sicCodes, incorporatedFrom: cfg.incorporatedFrom }
+        : undefined,
       limit: sched.batch_limit || 100,
       dryRun: sched.dry_run === 1 || settings.dry_run === 1,
       releaseId: releaseCheck.latestReleaseId || undefined,

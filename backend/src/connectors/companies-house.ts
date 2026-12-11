@@ -483,22 +483,25 @@ export class CompaniesHouseConnector implements SourceConnector {
 
     const pageSize = Math.min(100, Math.max(1, options.batchSize || Math.min(100, limit)));
     const sicCodes = resolveCompaniesHouseSicCodes(options.industryFilter, options.apiQuery?.sicCodes);
-    const companyStatus = options.apiQuery?.companyStatus || 'active';
+    const companyStatus = (options.apiQuery?.companyStatus || 'active').trim().toLowerCase();
+    const companyType = options.apiQuery?.companyType?.trim().toLowerCase();
 
     let currentOffset = offset;
     let totalRead = 0;
+    let totalMatched = 0;
     let totalHits = Number.POSITIVE_INFINITY;
     let hasMore = false;
     const apiDelayMs = options.apiDelayMs ?? 250;
 
-    while (totalRead < limit) {
-      const remaining = limit - totalRead;
+    while (totalMatched < limit) {
+      const remaining = limit - totalMatched;
       const requestSize = Math.min(pageSize, remaining);
       const qs = new URLSearchParams({
         company_status: companyStatus,
         size: String(requestSize),
         start_index: String(currentOffset)
       });
+      if (companyType) qs.set('company_type', companyType);
       if (sicCodes.length > 0) qs.set('sic_codes', sicCodes.join(','));
       if (options.apiQuery?.query) qs.set('company_name_includes', options.apiQuery.query);
       if (options.apiQuery?.incorporatedFrom) qs.set('incorporated_from', options.apiQuery.incorporatedFrom);
@@ -520,7 +523,16 @@ export class CompaniesHouseConnector implements SourceConnector {
       const pageCandidates: ConnectorCandidate[] = [];
       for (let i = 0; i < items.length; i++) {
         try {
-          const cand = mapCompaniesHouseApiItem(items[i], retrievedAt, options.releaseId);
+          const rawItem = items[i];
+          const itemStatus = String(rawItem?.company_status || '').trim().toLowerCase();
+          const itemType = String(rawItem?.company_type || '').trim().toLowerCase();
+          if (companyStatus && itemStatus && itemStatus !== companyStatus) {
+            continue;
+          }
+          if (companyType && itemType && itemType !== companyType) {
+            continue;
+          }
+          const cand = mapCompaniesHouseApiItem(rawItem, retrievedAt, options.releaseId);
           if (cand) pageCandidates.push(cand);
           else errors.push({ recordRef: `api:${currentOffset + i}`, message: 'Missing company_name or company_number' });
         } catch (err: any) {
@@ -529,6 +541,7 @@ export class CompaniesHouseConnector implements SourceConnector {
       }
 
       totalRead += items.length;
+      totalMatched += pageCandidates.length;
       currentOffset += items.length;
 
       if (options.onBatch) {
@@ -541,7 +554,7 @@ export class CompaniesHouseConnector implements SourceConnector {
 
       const exhausted = items.length < requestSize || currentOffset >= totalHits;
       hasMore = !exhausted;
-      if (exhausted || items.length === 0 || totalRead >= limit) {
+      if (exhausted || items.length === 0 || totalMatched >= limit || totalRead >= limit * 4) {
         break;
       }
 

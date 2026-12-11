@@ -40,6 +40,7 @@ export interface EndToEndPipelineOptions {
   mxLookup?: MxLookupFn;
   batchSize?: number;
   concurrency?: number;
+  autoDiscover?: boolean;
   autoCrawl?: boolean;
   autoQualify?: boolean;
   exportSnapshotDir?: string;
@@ -51,6 +52,7 @@ export async function runEndToEndPipeline(
 ) {
   const settings = await db.get<any>(`SELECT * FROM automation_settings WHERE id = 1`);
   const effectiveDryRun = options.dryRun !== undefined ? options.dryRun : (settings?.dry_run ?? 1) === 1;
+  const autoDiscover = options.autoDiscover !== undefined ? options.autoDiscover : true;
   const autoCrawl = options.autoCrawl !== undefined ? options.autoCrawl : (settings?.auto_crawl_discovered ?? 1) === 1;
   const autoQualify = options.autoQualify !== undefined ? options.autoQualify : (settings?.auto_qualify ?? 1) === 1;
 
@@ -227,7 +229,7 @@ export async function runEndToEndPipeline(
     let qualifiedCount = 0;
 
     // 3. Website Discovery
-    if (touchedIds.length > 0) {
+    if (autoDiscover && touchedIds.length > 0) {
       const discRes = await runWebsiteDiscovery(db, {
         companyIds: touchedIds,
         searchProvider: options.websiteSearchProvider

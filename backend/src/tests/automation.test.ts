@@ -704,6 +704,59 @@ test('Automation.5: Companies House API connector supports Basic auth, retries, 
     });
     assert.equal(dupRes.recordsImported, 0);
     assert.equal(dupRes.recordsSkipped, 3);
+
+    // companyType='ltd' + autoDiscover=false excludes LPs and dissolved entities and preserves 'pending' discovery status
+    const mixedHttpGet = async (url: string) => {
+      assert.match(url, /company_type=ltd/);
+      return {
+        hits: 3,
+        items: [
+          {
+            company_name: 'EXCLUDED PARTNERSHIP LP',
+            company_number: 'NL990001',
+            company_status: 'active',
+            company_type: 'limited-partnership',
+            sic_codes: ['47110']
+          },
+          {
+            company_name: 'DISSOLVED RETAIL LTD',
+            company_number: '11990002',
+            company_status: 'dissolved',
+            company_type: 'ltd',
+            sic_codes: ['47110']
+          },
+          {
+            company_name: 'NORTHBRIDGE RETAIL LTD',
+            company_number: '11990003',
+            company_status: 'active',
+            company_type: 'ltd',
+            sic_codes: ['47110'],
+            registered_office_address: { address_line_1: '10 Market St', locality: 'Manchester', postal_code: 'M1 1AA' }
+          }
+        ]
+      };
+    };
+
+    const ltdRun: any = await runEndToEndPipeline(db, {
+      sourceCode: 'companies_house',
+      countryFilter: 'GB',
+      cursor: '0',
+      limit: 5,
+      dryRun: false,
+      autoDiscover: false,
+      autoCrawl: false,
+      autoQualify: false,
+      apiDelayMs: 0,
+      apiQuery: { mode: 'advanced', companyType: 'ltd', companyStatus: 'active', sicCodes: ['47110'] },
+      httpGet: mixedHttpGet
+    });
+    assert.equal(ltdRun.status, 'completed');
+    assert.equal(ltdRun.records_inserted, 1);
+    const ltdRow = await db.get<any>(`SELECT name, source, website_discovery_status FROM businesses WHERE registration_number = '11990003'`);
+    assert.equal(ltdRow.name, 'NORTHBRIDGE RETAIL LTD');
+    assert.equal(ltdRow.website_discovery_status, 'pending');
+    const lpExcluded = await db.get<any>(`SELECT id FROM businesses WHERE registration_number = 'NL990001'`);
+    assert.equal(lpExcluded, undefined);
   } finally {
     if (prevKey === undefined) delete process.env.COMPANIES_HOUSE_API_KEY;
     else process.env.COMPANIES_HOUSE_API_KEY = prevKey;

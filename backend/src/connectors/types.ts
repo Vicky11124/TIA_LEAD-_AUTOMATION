@@ -30,6 +30,7 @@ export interface ConnectorImportOptions {
     mode?: 'basic' | 'advanced';
     sicCodes?: string[];
     companyStatus?: string;
+    companyType?: string;
     incorporatedFrom?: string;
     incorporatedTo?: string;
   };

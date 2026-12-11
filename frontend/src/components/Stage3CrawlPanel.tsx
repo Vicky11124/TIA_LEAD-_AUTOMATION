@@ -17,6 +17,9 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
   const [websiteCandidates, setWebsiteCandidates] = useState<any[]>([]);
   const [candFilter, setCandFilter] = useState('needs_review');
   const [candDecisionFilter, setCandDecisionFilter] = useState('');
+  const [candPage, setCandPage] = useState(1);
+  const [candTotalPages, setCandTotalPages] = useState(1);
+  const [candTotal, setCandTotal] = useState(0);
   const [verifySummary, setVerifySummary] = useState<any>(null);
   const [verifyBatchSize, setVerifyBatchSize] = useState(10);
   const [verifyBusy, setVerifyBusy] = useState(false);
@@ -49,7 +52,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
     try {
       const [qRes, wcRes, vsRes, jobsRes, cpRes, tvRes] = await Promise.all([
         axios.get(`/api/qualification/results?status=${encodeURIComponent(qualFilter)}&missingOnly=${missingOnly}&page=${qualPage}&pageSize=15`),
-        axios.get(`/api/discovery/candidates?status=${encodeURIComponent(candFilter)}&recommendedDecision=${encodeURIComponent(candDecisionFilter)}&page=1&pageSize=30`),
+        axios.get(`/api/discovery/candidates?status=${encodeURIComponent(candFilter)}&recommendedDecision=${encodeURIComponent(candDecisionFilter)}&page=${candPage}&pageSize=25`),
         axios.get('/api/discovery/candidates/verification-summary'),
         axios.get('/api/crawl/jobs?page=1&pageSize=10'),
         axios.get(`/api/contacts/candidates?reviewStatus=${encodeURIComponent(contactFilter)}&page=1&pageSize=25`),
@@ -59,6 +62,8 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
       setQualRows(qRes.data.items || []);
       setQualTotalPages(qRes.data.totalPages || 1);
       setWebsiteCandidates(wcRes.data.items || []);
+      setCandTotalPages(wcRes.data.totalPages || 1);
+      setCandTotal(wcRes.data.total || 0);
       setVerifySummary(vsRes.data || null);
       setCrawlJobs(jobsRes.data.items || []);
       setContactCandidates(cpRes.data.items || []);
@@ -69,7 +74,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
     } catch {
       setErrorMsg('Failed to load Stage 3 pipeline data.');
     }
-  }, [qualFilter, missingOnly, qualPage, candFilter, candDecisionFilter, contactFilter, tavilyFilter, tavilyPage]);
+  }, [qualFilter, missingOnly, qualPage, candFilter, candDecisionFilter, candPage, contactFilter, tavilyFilter, tavilyPage]);
 
   useEffect(() => {
     loadAll();
@@ -615,7 +620,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
       <div className="stage2-panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
           <div>
-            <h2>Website Candidates &amp; Automated Verification</h2>
+            <h2>Website Candidates (Manual Review &amp; Automated Verification)</h2>
             <p className="panel-subtitle">
               Evaluates candidate domains with controlled crawling against Companies House legal name, registration number, address, and contacts. Missing fields stay neutral.
             </p>
@@ -644,6 +649,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
             <div className="source-card">
               <div className="source-meta-line">Manual Review</div>
               <strong>{verifySummary.manualReviewCount ?? 0}</strong>
+              <div className="source-meta-line">Unverified Pending: {verifySummary.unverifiedPending ?? 0}</div>
             </div>
             <div className="source-card">
               <div className="source-meta-line">Verification Failures</div>
@@ -680,7 +686,14 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
           </div>
           <div className="stage2-field">
             <label>Review Status</label>
-            <select className="filter-select" value={candFilter} onChange={(e) => setCandFilter(e.target.value)}>
+            <select
+              className="filter-select"
+              value={candFilter}
+              onChange={(e) => {
+                setCandFilter(e.target.value);
+                setCandPage(1);
+              }}
+            >
               <option value="needs_review">Needs Review</option>
               <option value="confirmed">Confirmed</option>
               <option value="rejected">Rejected</option>
@@ -689,8 +702,16 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
           </div>
           <div className="stage2-field">
             <label>Verification Recommendation</label>
-            <select className="filter-select" value={candDecisionFilter} onChange={(e) => setCandDecisionFilter(e.target.value)}>
+            <select
+              className="filter-select"
+              value={candDecisionFilter}
+              onChange={(e) => {
+                setCandDecisionFilter(e.target.value);
+                setCandPage(1);
+              }}
+            >
               <option value="">All Recommendations</option>
+              <option value="unverified">Unverified Pending Only</option>
               <option value="auto_approve_recommended">Auto-Approve Recommended (85–100)</option>
               <option value="manual_review">Manual Review (60–84)</option>
               <option value="reject_recommended">Recommended Reject (&lt;60)</option>
@@ -706,11 +727,14 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
             >
               {verifyBusy ? 'Verifying...' : 'Verify Candidates'}
             </button>
-            {verifyBusy && (
-              <button type="button" className="btn btn-secondary" onClick={handleStopVerification}>
-                Stop
-              </button>
-            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleStopVerification}
+              disabled={!verifyBusy}
+            >
+              Stop Verification
+            </button>
             <button
               type="button"
               className="btn btn-secondary"
@@ -853,6 +877,26 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
             </tbody>
           </table>
         </div>
+
+        <div className="stage2-pagination">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={candPage <= 1}
+            onClick={() => setCandPage((p) => Math.max(1, p - 1))}
+          >
+            Previous
+          </button>
+          <span>Page {candPage} of {candTotalPages} ({candTotal} candidates)</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={candPage >= candTotalPages}
+            onClick={() => setCandPage((p) => Math.min(candTotalPages, p + 1))}
+          >
+            Next
+          </button>
+        </div>
       </div>
 
       <div className="stage2-panel">
@@ -979,6 +1023,26 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
               ))}
             </tbody>
           </table>
+        </div>
+
+        <div className="stage2-pagination">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={candPage <= 1}
+            onClick={() => setCandPage((p) => Math.max(1, p - 1))}
+          >
+            Previous
+          </button>
+          <span>Page {candPage} of {candTotalPages} ({candTotal} candidates)</span>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={candPage >= candTotalPages}
+            onClick={() => setCandPage((p) => Math.min(candTotalPages, p + 1))}
+          >
+            Next
+          </button>
         </div>
       </div>
 

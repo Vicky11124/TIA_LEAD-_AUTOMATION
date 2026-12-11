@@ -320,6 +320,25 @@ test('Verifier.2: Auto-Verify API toggle defaults disabled and enables automatic
     assert.equal(updatedBiz.website, 'https://harbourmarine.co.uk');
     assert.equal(updatedBiz.website_discovery_status, 'confirmed');
 
+    // Verify unverified filter & cache-control no-store on SPA root
+    const extraComp = await db.insertReturningId(
+      `INSERT INTO businesses (name, registration_number, country_code, source)
+       VALUES ('Unverified Fresh Ltd', 'NI445566', 'GB', 'companies_house')`
+    );
+    await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://unverifiedfresh.co.uk', 'unverifiedfresh.co.uk', 'tavily', 0.77, 'needs_review')`,
+      [extraComp]
+    );
+    const unvRes = await fetch(`${base}/api/discovery/candidates?status=needs_review&recommendedDecision=unverified&page=1&pageSize=10`);
+    assert.equal(unvRes.status, 200);
+    const unvJson: any = await unvRes.json();
+    assert.equal(unvJson.total, 1);
+    assert.equal(unvJson.items[0].normalized_domain, 'unverifiedfresh.co.uk');
+
+    const rootRes = await fetch(`${base}/`);
+    assert.ok((rootRes.headers.get('cache-control') || '').includes('no-store'));
+
     // Toggle back OFF cleanly
     await setAutoVerifySetting(db, false);
     assert.equal(await getAutoVerifySetting(db), false);

@@ -846,8 +846,12 @@ export async function listWebsiteCandidates(
     params.push(options.status);
   }
   if (options.recommendedDecision) {
-    conds.push('wc.recommended_decision = ?');
-    params.push(options.recommendedDecision);
+    if (options.recommendedDecision === 'unverified') {
+      conds.push('wc.verified_at IS NULL');
+    } else {
+      conds.push('wc.recommended_decision = ?');
+      params.push(options.recommendedDecision);
+    }
   }
   if (options.companyId) {
     conds.push('wc.company_id = ?');
@@ -865,7 +869,7 @@ export async function listWebsiteCandidates(
      FROM website_candidates wc
      JOIN businesses b ON b.id = wc.company_id
      ${where}
-     ORDER BY wc.verification_score DESC NULLS LAST, wc.id DESC
+     ORDER BY CASE WHEN wc.verified_at IS NULL THEN 0 ELSE 1 END, wc.company_id DESC, wc.verification_score DESC NULLS LAST, wc.id DESC
      LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]
   );

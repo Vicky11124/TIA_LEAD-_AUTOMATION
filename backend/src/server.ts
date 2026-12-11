@@ -70,7 +70,15 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 const frontendBuildPath = path.join(__dirname, '../../frontend/build');
-app.use(express.static(frontendBuildPath));
+app.use(
+  express.static(frontendBuildPath, {
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      }
+    }
+  })
+);
 
 const activeConnections: Set<WebSocket> = new Set();
 
@@ -308,6 +316,7 @@ app.use('/api', createAutomationRouter());
 
 // Fallback index.html for SPA routing
 app.get('*', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.sendFile(path.join(frontendBuildPath, 'index.html'), (err) => {
     if (err) res.status(404).json({ error: 'Frontend build not found. Run npm run build in frontend.' });
   });

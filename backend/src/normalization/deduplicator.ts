@@ -1,4 +1,4 @@
-import { Database } from 'sqlite';
+import { Database, withDbTransaction } from '../db';
 import {
   normalizeAddress,
   normalizeCompanyName,
@@ -205,6 +205,7 @@ async function findIdentityMatch(
 
   // 3. Normalised name + country (requires supporting signal to auto-merge; otherwise flag for review)
   if (norm.normalizedName) {
+    const countryClause = norm.countryCode ? `AND (country_code IS NULL OR country_code = ?)` : '';
     const candidates = await db.all<ExistingCompanyRow[]>(
       `SELECT * FROM businesses
        WHERE is_duplicate = 0
@@ -212,9 +213,11 @@ async function findIdentityMatch(
            LOWER(COALESCE(normalized_name, '')) = ?
            OR LOWER(name) = ?
          )
-         AND (? IS NULL OR country_code IS NULL OR country_code = ?)
+         ${countryClause}
        LIMIT 10`,
-      [norm.normalizedName, norm.name.toLowerCase(), norm.countryCode || null, norm.countryCode || null]
+      norm.countryCode
+        ? [norm.normalizedName, norm.name.toLowerCase(), norm.countryCode]
+        : [norm.normalizedName, norm.name.toLowerCase()]
     );
 
     for (const row of candidates) {
@@ -368,9 +371,10 @@ async function upsertContactPoint(
   validationStatus: string
 ): Promise<void> {
   await db.run(
-    `INSERT OR IGNORE INTO contact_points
+    `INSERT INTO contact_points
       (company_id, point_type, value, normalized_value, source_url, extraction_method, validation_status)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (company_id, point_type, LOWER(value)) DO NOTHING`,
     [companyId, pointType, value, normalizedValue || value, sourceUrl || null, `source:${sourceCode}`, validationStatus]
   );
 }
@@ -416,14 +420,23 @@ export async function ingestCandidate(
         existingSourceRec.id
       ]
     );
+    const mainPhoneVal = norm.phoneE164 || null;
+    const rawPhoneVal = norm.phoneE164 || norm.phone || null;
+    const mainPhoneExpr = mainPhoneVal
+      ? `CASE WHEN primary_source_id = ? THEN ? ELSE COALESCE(NULLIF(main_phone, ''), ?) END`
+      : `COALESCE(NULLIF(main_phone, ''), ?)`;
+    const phoneExpr = rawPhoneVal
+      ? `CASE WHEN primary_source_id = ? THEN ? ELSE COALESCE(NULLIF(phone, ''), ?) END`
+      : `COALESCE(NULLIF(phone, ''), ?)`;
+
     await db.run(
       `UPDATE businesses SET
         website = COALESCE(NULLIF(website, ''), ?),
         domain = COALESCE(NULLIF(domain, ''), ?),
         general_email = COALESCE(NULLIF(general_email, ''), ?),
         email = COALESCE(NULLIF(email, ''), ?),
-        main_phone = CASE WHEN primary_source_id = ? AND ? IS NOT NULL THEN ? ELSE COALESCE(NULLIF(main_phone, ''), ?) END,
-        phone = CASE WHEN primary_source_id = ? AND ? IS NOT NULL THEN ? ELSE COALESCE(NULLIF(phone, ''), ?) END,
+        main_phone = ${mainPhoneExpr},
+        phone = ${phoneExpr},
         latitude = COALESCE(latitude, ?),
         longitude = COALESCE(longitude, ?),
         overture_gers_id = COALESCE(overture_gers_id, ?),
@@ -436,14 +449,8 @@ export async function ingestCandidate(
         norm.domain || null,
         norm.email || null,
         norm.email || null,
-        sourceId,
-        norm.phoneE164 || null,
-        norm.phoneE164 || null,
-        norm.phoneE164 || null,
-        sourceId,
-        norm.phoneE164 || norm.phone || null,
-        norm.phoneE164 || norm.phone || null,
-        norm.phoneE164 || norm.phone || null,
+        ...(mainPhoneVal ? [sourceId, mainPhoneVal, mainPhoneVal] : [null]),
+        ...(rawPhoneVal ? [sourceId, rawPhoneVal, rawPhoneVal] : [null]),
         input.latitude ?? null,
         input.longitude ?? null,
         input.overtureGersId || null,
@@ -526,7 +533,7 @@ export async function ingestCandidate(
     );
   } else {
     // Insert as a distinct company record (even if flagged for review; never auto-merge uncertain matches)
-    const insertRes = await db.run(
+    companyId = await db.insertReturningId(
       `INSERT INTO businesses (
         name, normalized_name, category, industry_raw, industry_normalized, sic_codes,
         registration_number, address, normalized_address, address_type,
@@ -572,11 +579,10 @@ export async function ingestCandidate(
         input.confidence ?? null
       ]
     );
-    companyId = insertRes.lastID!;
   }
 
   // Record source provenance
-  const srRes = await db.run(
+  const sourceRecordId = await db.insertReturningId(
     `INSERT INTO source_records (
       source_id, external_id, company_id, raw_name, raw_domain, raw_country, raw_industry, raw_payload_json, provenance_url, release_id, record_hash, ingested_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -595,7 +601,6 @@ export async function ingestCandidate(
       retrievedAt
     ]
   );
-  const sourceRecordId = srRes.lastID!;
 
   // Record contact points when present
   if (norm.email) {
@@ -625,7 +630,7 @@ export async function ingestCandidate(
 
   // Record merge decision if auto-merged or flagged for review
   if (match.matchType === 'auto_merge' && match.company) {
-    const mdRes = await db.run(
+    mergeDecisionId = await db.insertReturningId(
       `INSERT INTO merge_decisions (
         surviving_company_id, candidate_company_id, source_record_id, match_rule, confidence, decision_status, evidence_json, decided_by, decided_at
       ) VALUES (?, NULL, ?, ?, ?, 'auto_merged', ?, 'system', CURRENT_TIMESTAMP)`,
@@ -637,10 +642,9 @@ export async function ingestCandidate(
         JSON.stringify(match.evidence || {})
       ]
     );
-    mergeDecisionId = mdRes.lastID;
   } else if (match.matchType === 'flag_review' && match.company) {
     action = 'flagged_review';
-    const mdRes = await db.run(
+    mergeDecisionId = await db.insertReturningId(
       `INSERT INTO merge_decisions (
         surviving_company_id, candidate_company_id, source_record_id, match_rule, confidence, decision_status, evidence_json
       ) VALUES (?, ?, ?, ?, ?, 'pending_review', ?)`,
@@ -653,7 +657,6 @@ export async function ingestCandidate(
         JSON.stringify(match.evidence || {})
       ]
     );
-    mergeDecisionId = mdRes.lastID;
   }
 
   return {
@@ -732,9 +735,8 @@ export async function resolveMergeReview(
   if (review.candidate_company_id && review.surviving_company_id && review.candidate_company_id !== review.surviving_company_id) {
     const candidate = await db.get<any>(`SELECT * FROM businesses WHERE id = ?`, [review.candidate_company_id]);
     if (candidate) {
-      await db.exec('BEGIN IMMEDIATE');
-      try {
-        await db.run(
+      await withDbTransaction(db, async (tx) => {
+        await tx.run(
           `UPDATE businesses SET
             domain = COALESCE(NULLIF(domain, ''), ?),
             website = COALESCE(NULLIF(website, ''), ?),
@@ -760,23 +762,19 @@ export async function resolveMergeReview(
             review.surviving_company_id
           ]
         );
-        await db.run(
+        await tx.run(
           `UPDATE businesses SET is_duplicate = 1, merged_into_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [review.surviving_company_id, review.candidate_company_id]
         );
-        await db.run(
+        await tx.run(
           `UPDATE source_records SET company_id = ?, updated_at = CURRENT_TIMESTAMP WHERE company_id = ?`,
           [review.surviving_company_id, review.candidate_company_id]
         );
-        await db.run(
+        await tx.run(
           `UPDATE merge_decisions SET decision_status = 'approved', decided_by = ?, decided_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [decidedBy, reviewId]
         );
-        await db.exec('COMMIT');
-      } catch (err) {
-        await db.exec('ROLLBACK').catch(() => {});
-        throw err;
-      }
+      });
     }
   } else {
     await db.run(

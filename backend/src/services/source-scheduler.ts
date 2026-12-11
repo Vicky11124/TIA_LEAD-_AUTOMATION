@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { Database } from 'sqlite';
-import { getDb, resolveExportsDir } from '../db';
+import { Database, getDb, resolveExportsDir, sqlNow, sqlNowPlusCadenceHours } from '../db';
 import {
   checkDuckDbAvailability,
   discoverLatestOvertureRelease
@@ -284,7 +283,7 @@ export async function tickScheduler(
   const dueSchedules = await db.all<any[]>(
     `SELECT * FROM source_schedules
      WHERE is_enabled = 1
-       AND (next_scheduled_run_at IS NULL OR next_scheduled_run_at <= datetime('now'))
+       AND (next_scheduled_run_at IS NULL OR next_scheduled_run_at <= ${sqlNow(db.dialect)})
      ORDER BY id ASC`
   );
 
@@ -310,7 +309,7 @@ export async function tickScheduler(
       });
     } catch (err: any) {
       await db.run(
-        `UPDATE source_schedules SET last_status = 'error', last_error = ?, next_scheduled_run_at = datetime('now', '+' || cadence_hours || ' hours'), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        `UPDATE source_schedules SET last_status = 'error', last_error = ?, next_scheduled_run_at = ${sqlNowPlusCadenceHours(db.dialect)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [err?.message || 'Release check failed', sched.id]
       );
       skippedSchedules.push({ sourceCode: sched.source_code, reason: err?.message || 'Release check failed' });
@@ -319,7 +318,7 @@ export async function tickScheduler(
 
     if (!releaseCheck.hasUpdate && !options.forceImport) {
       await db.run(
-        `UPDATE source_schedules SET next_scheduled_run_at = datetime('now', '+' || cadence_hours || ' hours'), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+        `UPDATE source_schedules SET next_scheduled_run_at = ${sqlNowPlusCadenceHours(db.dialect)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [sched.id]
       );
       skippedSchedules.push({ sourceCode: sched.source_code, reason: 'No new release or file update detected' });
@@ -350,7 +349,7 @@ export async function tickScheduler(
     });
 
     await db.run(
-      `UPDATE source_schedules SET next_scheduled_run_at = datetime('now', '+' || cadence_hours || ' hours'), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      `UPDATE source_schedules SET next_scheduled_run_at = ${sqlNowPlusCadenceHours(db.dialect)}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [sched.id]
     );
     triggeredRuns.push(run);

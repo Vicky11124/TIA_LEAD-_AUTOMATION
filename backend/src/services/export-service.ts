@@ -1,5 +1,5 @@
 import { Writable } from 'stream';
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { getQualityControlSummary } from './quality-control';
 import { getDashboardAnalytics } from './analytics-service';
 
@@ -121,7 +121,7 @@ export async function streamExportToWritable(
   const snapshotAt = new Date().toISOString();
   const chunkSize = Math.min(2000, Math.max(50, options.chunkSize || 500));
 
-  const jobRes = await db.run(
+  const exportJobId = await db.insertReturningId(
     `INSERT INTO export_jobs (export_type, format, filter_json, status)
      VALUES (?, ?, ?, 'running')`,
     [
@@ -134,7 +134,6 @@ export async function streamExportToWritable(
       })
     ]
   );
-  const exportJobId = jobRes.lastID!;
 
   try {
     if (options.type === 'qc_report') {
@@ -229,7 +228,7 @@ export async function streamExportToWritable(
     await db.run(
       `UPDATE export_jobs SET status = 'failed', error_message = ? WHERE id = ?`,
       [err?.message || 'Export failed', exportJobId]
-    ).catch(() => {});
+    ).catch(() => { });
     throw err;
   }
 }

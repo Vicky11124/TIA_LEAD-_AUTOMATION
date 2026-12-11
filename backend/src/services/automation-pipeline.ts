@@ -1,7 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { Database } from 'sqlite';
-import { withDbTransaction } from '../db';
+import { Database, withDbTransaction } from '../db';
 import {
   discoverLatestOvertureRelease,
   DuckDbQueryExecutor,
@@ -158,15 +157,14 @@ export async function runEndToEndPipeline(
     };
   }
 
-  const runInsert = await withDbTransaction(db, async () => {
-    return db.run(
+  const pipelineRunId = await withDbTransaction(db, async (tx) => {
+    return tx.insertReturningId(
       `INSERT INTO pipeline_runs (
         schedule_id, source_code, release_id, dry_run, status, current_stage, started_at
       ) VALUES (?, ?, ?, 0, 'running', 'import', CURRENT_TIMESTAMP)`,
       [options.scheduleId || null, options.sourceCode, releaseId || null]
     );
   });
-  const pipelineRunId = runInsert.lastID!;
 
   const updateStage = async (stage: string, fields: Record<string, any> = {}) => {
     const keys = Object.keys(fields);
@@ -376,20 +374,20 @@ export async function runEndToEndPipeline(
     const errMsg = err?.message || 'Pipeline run failed';
     // Roll back partially created records and fail child jobs cleanly so no orphan records or duplicate jobs remain
     try {
-      await withDbTransaction(db, async () => {
+      await withDbTransaction(db, async (tx) => {
         for (const jobId of [crawlProcessingJobId, qualProcessingJobId]) {
           if (!jobId) continue;
-          await db.run(
+          await tx.run(
             `UPDATE job_batches SET status = 'failed', last_error = ?, updated_at = CURRENT_TIMESTAMP
              WHERE processing_job_id = ? AND status IN ('pending', 'claimed', 'running')`,
             [errMsg, jobId]
           );
-          await db.run(
+          await tx.run(
             `UPDATE processing_jobs SET status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP
              WHERE id = ? AND status IN ('pending', 'running', 'paused')`,
             [errMsg, jobId]
           );
-          await db.run(
+          await tx.run(
             `UPDATE crawl_jobs SET status = 'failed', error_message = ?, updated_at = CURRENT_TIMESTAMP
              WHERE processing_job_id = ? AND status IN ('pending', 'running', 'paused')`,
             [errMsg, jobId]
@@ -398,35 +396,36 @@ export async function runEndToEndPipeline(
 
         if (createdSourceRecordIds.length > 0) {
           const ph = createdSourceRecordIds.map(() => '?').join(',');
-          await db.run(`DELETE FROM merge_decisions WHERE source_record_id IN (${ph})`, createdSourceRecordIds);
-          await db.run(`DELETE FROM source_records WHERE id IN (${ph})`, createdSourceRecordIds);
+          await tx.run(`DELETE FROM merge_decisions WHERE source_record_id IN (${ph})`, createdSourceRecordIds);
+          await tx.run(`DELETE FROM source_records WHERE id IN (${ph})`, createdSourceRecordIds);
         }
 
         if (insertedCompanyIds.length > 0) {
           const ph = insertedCompanyIds.map(() => '?').join(',');
-          await db.run(`DELETE FROM apollo_usage_logs WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM enrichment_jobs WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM verification_logs WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM contact_points WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM contacts WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM website_candidates WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM crawl_pages WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(`DELETE FROM crawl_jobs WHERE company_id IN (${ph})`, insertedCompanyIds);
-          await db.run(
+          await tx.run(`DELETE FROM apollo_usage_logs WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM enrichment_jobs WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM verification_logs WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM contact_points WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM contacts WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM website_discovery_logs WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM website_candidates WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM crawl_pages WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM crawl_jobs WHERE company_id IN (${ph})`, insertedCompanyIds);
+          await tx.run(
             `DELETE FROM merge_decisions WHERE surviving_company_id IN (${ph}) OR candidate_company_id IN (${ph})`,
             [...insertedCompanyIds, ...insertedCompanyIds]
           );
-          await db.run(`DELETE FROM businesses WHERE id IN (${ph})`, insertedCompanyIds);
+          await tx.run(`DELETE FROM businesses WHERE id IN (${ph})`, insertedCompanyIds);
         }
 
         if (trackedImportId) {
-          await db.run(
+          await tx.run(
             `UPDATE source_imports SET status = 'failed', errors_json = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
             [JSON.stringify([{ recordRef: 'pipeline', message: errMsg }]), trackedImportId]
           );
         }
 
-        await db.run(
+        await tx.run(
           `UPDATE pipeline_runs
            SET status = 'failed', error_message = ?, records_inserted = 0, records_merged = 0,
                records_flagged = 0, websites_found = 0, emails_extracted = 0, phones_extracted = 0,
@@ -435,7 +434,7 @@ export async function runEndToEndPipeline(
           [errMsg, pipelineRunId]
         );
         if (options.scheduleId) {
-          await db.run(
+          await tx.run(
             `UPDATE source_schedules SET last_status = 'failed', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
             [errMsg, options.scheduleId]
           );

@@ -1,11 +1,10 @@
-import { Database } from 'sqlite';
+import { Database, withDbTransaction } from '../db';
 import { CompaniesHouseConnector } from '../connectors/companies-house';
 import { OpenStreetMapConnector } from '../connectors/openstreetmap';
 import { SecEdgarConnector } from '../connectors/sec-edgar';
 import { WebsiteSeedConnector } from '../connectors/website-seed';
 import { DuckDbQueryExecutor, OverturePlacesConnector, resolveOvertureCategoriesForIndustry } from '../connectors/overture-places';
 import { ConnectorCandidate, ConnectorImportOptions, ConnectorMetadata, SourceConnector } from '../connectors/types';
-import { withDbTransaction } from '../db';
 import { ingestCandidate, NormalizedPreviewRecord, previewCandidate } from '../normalization/deduplicator';
 import { normalizeCountry } from '../normalization/normalizer';
 import { listCountries, listIndustries, resolveIndustry } from './taxonomy-service';
@@ -202,12 +201,11 @@ export async function runSourceImport(db: Database, req: RunImportRequest) {
   const enabledIndustries = new Set((await listIndustries(db, { enabledOnly: true })).map((i) => i.code.toLowerCase()));
 
   const importMode = req.filePath ? 'file' : (req.rawContent ? 'preview' : 'api');
-  const insertImport = await db.run(
+  const importId = await db.insertReturningId(
     `INSERT INTO source_imports (source_id, import_mode, file_path, country_filter, industry_filter, status, cursor_checkpoint, started_at)
      VALUES (?, ?, ?, ?, ?, 'running', ?, CURRENT_TIMESTAMP)`,
     [sourceRow.id, importMode, req.filePath || null, req.countryFilter || null, req.industryFilter || null, req.cursor || null]
   );
-  const importId = insertImport.lastID!;
 
   let recordsRead = 0;
   let recordsImported = 0;
@@ -241,15 +239,15 @@ export async function runSourceImport(db: Database, req: RunImportRequest) {
       apiDelayMs: req.apiDelayMs,
       retryDelayMs: req.retryDelayMs,
       onBatch: async (candidates: ConnectorCandidate[], nextCursor?: string) => {
-        await withDbTransaction(db, async () => {
+        await withDbTransaction(db, async (tx) => {
           for (const cand of candidates) {
             recordsRead++;
-            const resolved = await resolveCandidateWithTaxonomy(db, cand);
+            const resolved = await resolveCandidateWithTaxonomy(tx, cand);
             if (!passesFilters(resolved, req.countryFilter, req.industryFilter, enabledCountries, enabledIndustries)) {
               recordsSkipped++;
               continue;
             }
-            const outcome = await ingestCandidate(db, sourceRow.id, resolved);
+            const outcome = await ingestCandidate(tx, sourceRow.id, resolved);
             touchedCompanyIds.add(outcome.companyId);
             if (outcome.action === 'inserted') {
               recordsImported++;
@@ -268,7 +266,7 @@ export async function runSourceImport(db: Database, req: RunImportRequest) {
               recordsSkipped++;
             }
           }
-          await db.run(
+          await tx.run(
             `UPDATE source_imports
              SET cursor_checkpoint = ?, records_read = ?, records_imported = ?, records_merged = ?,
                  records_flagged_review = ?, records_skipped = ?, updated_at = CURRENT_TIMESTAMP

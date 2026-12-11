@@ -1,5 +1,5 @@
 import * as cheerio from 'cheerio';
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { normalizeEmail, normalizePhone } from '../normalization/normalizer';
 
 export type EmailClass = 'general_business' | 'department' | 'personal_looking' | 'unclassified';
@@ -287,7 +287,7 @@ export async function saveExtractedContacts(
         evidence_snippet, extracted_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(company_id, point_type, LOWER(value)) DO UPDATE SET
-        confidence = MAX(contact_points.confidence, excluded.confidence),
+        confidence = CASE WHEN excluded.confidence > contact_points.confidence THEN excluded.confidence ELSE contact_points.confidence END,
         source_url = COALESCE(contact_points.source_url, excluded.source_url),
         email_class = COALESCE(contact_points.email_class, excluded.email_class),
         domain_consistent = COALESCE(contact_points.domain_consistent, excluded.domain_consistent)`,

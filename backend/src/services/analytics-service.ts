@@ -1,4 +1,4 @@
-import { Database } from 'sqlite';
+import { Database } from '../db';
 
 function pct(part: number, total: number): number {
   if (!total || total <= 0) return 0;

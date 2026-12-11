@@ -1,5 +1,4 @@
-import { Database } from 'sqlite';
-import { withDbTransaction } from '../db';
+import { Database, sqlNowPlusSecondsPlaceholder, withDbTransaction } from '../db';
 import { evaluateCompanyQualification } from './validation-qualification';
 
 export type BatchProcessor = (
@@ -85,8 +84,8 @@ export async function createJob(db: Database, input: CreateJobInput) {
     targetIds = rows.map((r) => r.id);
   }
 
-  const jobId = await withDbTransaction(db, async () => {
-    const res = await db.run(
+  const jobId = await withDbTransaction(db, async (tx) => {
+    const id = await tx.insertReturningId(
       `INSERT INTO processing_jobs (
         job_type, status, dedupe_key, config_json, total_items,
         batch_size, concurrency, max_attempts
@@ -101,19 +100,18 @@ export async function createJob(db: Database, input: CreateJobInput) {
         maxAttempts
       ]
     );
-    const id = res.lastID!;
 
     let batchIndex = 0;
     for (let i = 0; i < targetIds.length; i += batchSize) {
       const slice = targetIds.slice(i, i + batchSize);
-      await db.run(
+      await tx.run(
         `INSERT INTO job_batches (processing_job_id, batch_index, item_ids_json, item_count, status, max_attempts)
          VALUES (?, ?, ?, ?, 'pending', ?)`,
         [id, batchIndex++, JSON.stringify(slice), slice.length, maxAttempts]
       );
     }
 
-    await appendJobLog(db, id, 'info', `Created ${input.jobType} job with ${targetIds.length} items in ${batchIndex} batches.`);
+    await appendJobLog(tx, id, 'info', `Created ${input.jobType} job with ${targetIds.length} items in ${batchIndex} batches.`);
     return id;
   });
 
@@ -121,15 +119,54 @@ export async function createJob(db: Database, input: CreateJobInput) {
 }
 
 /**
- * Atomically claim the next pending batch using BEGIN IMMEDIATE so two workers cannot claim the same batch.
+ * Atomically claim the next pending batch:
+ * - PostgreSQL: client-scoped transaction using FOR UPDATE SKIP LOCKED CTE
+ * - SQLite: serialized BEGIN IMMEDIATE transaction
  */
 export async function claimNextBatch(
   db: Database,
   jobId: number,
   workerId: string
 ): Promise<{ id: number; batch_index: number; item_ids: number[]; attempts: number; max_attempts: number } | null> {
-  return withDbTransaction(db, async () => {
-    const jobRow = await db.get<{ status: string }>(
+  if (db.dialect === 'postgres') {
+    // Single-statement atomic CTE using FOR UPDATE SKIP LOCKED (no extra BEGIN/COMMIT round-trips needed)
+    const claimed = await db.get<any>(
+      `WITH job_ok AS (
+         SELECT id FROM processing_jobs WHERE id = ? AND status = 'running'
+       ),
+       next_batch AS (
+         SELECT jb.id
+         FROM job_batches jb
+         JOIN job_ok ON job_ok.id = jb.processing_job_id
+         WHERE jb.status = 'pending'
+           AND (jb.next_retry_at IS NULL OR jb.next_retry_at <= NOW())
+         ORDER BY jb.batch_index ASC
+         FOR UPDATE OF jb SKIP LOCKED
+         LIMIT 1
+       )
+       UPDATE job_batches jb
+       SET status = 'claimed',
+           worker_id = ?,
+           attempts = attempts + 1,
+           claimed_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       FROM next_batch
+       WHERE jb.id = next_batch.id
+       RETURNING jb.id, jb.batch_index, jb.item_ids_json, jb.attempts, jb.max_attempts`,
+      [jobId, workerId]
+    );
+    if (!claimed) return null;
+    return {
+      id: Number(claimed.id),
+      batch_index: Number(claimed.batch_index),
+      item_ids: JSON.parse(claimed.item_ids_json || '[]'),
+      attempts: Number(claimed.attempts),
+      max_attempts: Number(claimed.max_attempts)
+    };
+  }
+
+  return withDbTransaction(db, async (tx) => {
+    const jobRow = await tx.get<{ status: string }>(
       `SELECT status FROM processing_jobs WHERE id = ?`,
       [jobId]
     );
@@ -137,7 +174,7 @@ export async function claimNextBatch(
       return null;
     }
 
-    const candidate = await db.get<any>(
+    const candidate = await tx.get<any>(
       `SELECT id, batch_index, item_ids_json, attempts, max_attempts
        FROM job_batches
        WHERE processing_job_id = ?
@@ -152,7 +189,7 @@ export async function claimNextBatch(
       return null;
     }
 
-    const upd = await db.run(
+    const upd = await tx.run(
       `UPDATE job_batches
        SET status = 'claimed', worker_id = ?, attempts = attempts + 1,
            claimed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
@@ -194,15 +231,15 @@ async function processSingleBatch(
     const result = await processor(db, batch.item_ids, config, jobId);
     const durationMs = Math.max(1, Date.now() - t0);
 
-    await withDbTransaction(db, async () => {
-      await db.run(
+    await withDbTransaction(db, async (tx) => {
+      await tx.run(
         `UPDATE job_batches
          SET status = 'completed', duration_ms = ?, completed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
          WHERE id = ?`,
         [durationMs, batch.id]
       );
 
-      const stats = await db.get<any>(
+      const stats = await tx.get<any>(
         `SELECT
            COALESCE(SUM(CASE WHEN status = 'completed' THEN item_count ELSE 0 END), 0) as done_items,
            COALESCE(SUM(CASE WHEN status = 'completed' THEN duration_ms ELSE 0 END), 0) as done_ms,
@@ -214,7 +251,7 @@ async function processSingleBatch(
       const doneMs = Number(stats?.done_ms || 0);
       const avgItemMs = doneItems > 0 ? Number((doneMs / doneItems).toFixed(2)) : null;
 
-      await db.run(
+      await tx.run(
         `UPDATE processing_jobs
          SET processed_items = processed_items + ?,
              qualified_items = qualified_items + ?,
@@ -240,20 +277,20 @@ async function processSingleBatch(
     const errMsg = err?.message || 'Batch execution failed';
     const exhausted = batch.attempts >= batch.max_attempts;
 
-    await withDbTransaction(db, async () => {
+    await withDbTransaction(db, async (tx) => {
       if (exhausted) {
-        await db.run(
+        await tx.run(
           `UPDATE job_batches SET status = 'dead_letter', last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
           [errMsg, batch.id]
         );
         for (const companyId of batch.item_ids) {
-          await db.run(
+          await tx.run(
             `INSERT INTO job_dead_letters (processing_job_id, job_batch_id, company_id, payload_json, attempts, last_error)
              VALUES (?, ?, ?, ?, ?, ?)`,
             [jobId, batch.id, companyId, JSON.stringify({ batchIndex: batch.batch_index }), batch.attempts, errMsg]
           );
         }
-        await db.run(
+        await tx.run(
           `UPDATE processing_jobs
            SET failed_items = failed_items + ?,
                dead_letter_count = dead_letter_count + ?,
@@ -263,19 +300,19 @@ async function processSingleBatch(
            WHERE id = ?`,
           [batch.item_ids.length, batch.item_ids.length, errMsg, jobId]
         );
-        await appendJobLog(db, jobId, 'error', `Batch ${batch.batch_index} moved to dead-letter after ${batch.attempts} attempts: ${errMsg}`);
+        await appendJobLog(tx, jobId, 'error', `Batch ${batch.batch_index} moved to dead-letter after ${batch.attempts} attempts: ${errMsg}`);
       } else {
         const delaySec = retryBaseDelaySec > 0 ? retryBaseDelaySec * Math.pow(2, batch.attempts - 1) : 0;
-        await db.run(
+        await tx.run(
           `UPDATE job_batches
            SET status = 'pending',
                last_error = ?,
-               next_retry_at = datetime('now', '+' || ? || ' seconds'),
+               next_retry_at = ${sqlNowPlusSecondsPlaceholder(tx.dialect)},
                updated_at = CURRENT_TIMESTAMP
            WHERE id = ?`,
           [errMsg, delaySec, batch.id]
         );
-        await appendJobLog(db, jobId, 'warn', `Batch ${batch.batch_index} attempt ${batch.attempts} failed (${errMsg}); scheduled retry in ${delaySec}s`);
+        await appendJobLog(tx, jobId, 'warn', `Batch ${batch.batch_index} attempt ${batch.attempts} failed (${errMsg}); scheduled retry in ${delaySec}s`);
       }
     });
 
@@ -474,13 +511,13 @@ export async function recoverInterruptedJobs(
   const recoveredIds: number[] = [];
 
   for (const row of interrupted) {
-    await withDbTransaction(db, async () => {
-      await db.run(
+    await withDbTransaction(db, async (tx) => {
+      await tx.run(
         `UPDATE job_batches SET status = 'pending', worker_id = NULL, updated_at = CURRENT_TIMESTAMP
          WHERE processing_job_id = ? AND status = 'claimed'`,
         [row.id]
       );
-      await db.run(
+      await tx.run(
         `UPDATE processing_jobs
          SET status = 'paused', paused_at = CURRENT_TIMESTAMP,
              error_message = 'Recovered after application restart; ready to resume from checkpoint',
@@ -488,7 +525,7 @@ export async function recoverInterruptedJobs(
          WHERE id = ?`,
         [row.id]
       );
-      await appendJobLog(db, row.id, 'warn', 'Recovered interrupted job after application restart; reset claimed batches to pending.');
+      await appendJobLog(tx, row.id, 'warn', 'Recovered interrupted job after application restart; reset claimed batches to pending.');
     });
     recoveredIds.push(row.id);
 

@@ -1,5 +1,4 @@
-import { Database } from 'sqlite';
-import { withDbTransaction } from '../db';
+import { Database, withDbTransaction } from '../db';
 import {
   normalizeCompanyName,
   normalizeWebsiteAndDomain
@@ -305,16 +304,16 @@ export async function runWebsiteDiscovery(
   const outcomes = await previewWebsiteDiscovery(db, options);
   const now = new Date().toISOString();
 
-  await withDbTransaction(db, async () => {
+  await withDbTransaction(db, async (tx) => {
     for (const out of outcomes) {
       for (const c of out.candidates) {
-        await db.run(
+        await tx.run(
           `INSERT INTO website_candidates (
             company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status, evidence_json, search_query, source_result_url, discovered_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(company_id, LOWER(normalized_domain)) DO UPDATE SET
             website_url = excluded.website_url,
-            discovery_confidence = MAX(website_candidates.discovery_confidence, excluded.discovery_confidence),
+            discovery_confidence = CASE WHEN excluded.discovery_confidence > website_candidates.discovery_confidence THEN excluded.discovery_confidence ELSE website_candidates.discovery_confidence END,
             verification_status = CASE
               WHEN website_candidates.verification_status IN ('confirmed', 'rejected') THEN website_candidates.verification_status
               ELSE excluded.verification_status
@@ -339,7 +338,7 @@ export async function runWebsiteDiscovery(
 
       if (out.status === 'confirmed' && out.chosenWebsite && out.chosenDomain) {
         const topCand = out.candidates[0];
-        await db.run(
+        await tx.run(
           `UPDATE businesses SET
             website = ?,
             domain = ?,
@@ -357,7 +356,7 @@ export async function runWebsiteDiscovery(
           [out.chosenWebsite, out.chosenDomain, topCand.discoverySource, topCand.confidence, now, out.companyId]
         );
       } else if (out.status === 'needs_review') {
-        await db.run(
+        await tx.run(
           `UPDATE businesses SET
             website_discovery_status = 'needs_review',
             website_discovered_at = ?,
@@ -371,7 +370,7 @@ export async function runWebsiteDiscovery(
           [now, out.companyId]
         );
       } else {
-        await db.run(
+        await tx.run(
           `UPDATE businesses SET
             website_discovery_status = 'none_found',
             website_discovered_at = ?,
@@ -612,17 +611,17 @@ async function persistDiscoveryOutcome(
   rawResults: any[]
 ): Promise<void> {
   const now = new Date().toISOString();
-  await withDbTransaction(db, async () => {
+  await withDbTransaction(db, async (tx) => {
     for (const c of out.candidates) {
       const resultUrl = typeof c.evidence?.sourceResultUrl === 'string' ? c.evidence.sourceResultUrl : c.websiteUrl;
-      await db.run(
+      await tx.run(
         `INSERT INTO website_candidates (
           company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status, evidence_json, search_query, source_result_url, discovered_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(company_id, LOWER(normalized_domain)) DO UPDATE SET
           website_url = excluded.website_url,
           discovery_source = excluded.discovery_source,
-          discovery_confidence = MAX(website_candidates.discovery_confidence, excluded.discovery_confidence),
+          discovery_confidence = CASE WHEN excluded.discovery_confidence > website_candidates.discovery_confidence THEN excluded.discovery_confidence ELSE website_candidates.discovery_confidence END,
           verification_status = CASE
             WHEN website_candidates.verification_status IN ('confirmed', 'rejected') THEN website_candidates.verification_status
             ELSE excluded.verification_status
@@ -646,7 +645,7 @@ async function persistDiscoveryOutcome(
     }
 
     if (searchQuery) {
-      await db.run(
+      await tx.run(
         `INSERT INTO website_discovery_logs (
           company_id, search_provider, search_query, search_depth, status,
           selected_website_url, selected_domain, source_result_url, confidence_score,
@@ -671,7 +670,7 @@ async function persistDiscoveryOutcome(
 
     if (out.status === 'confirmed' && out.chosenWebsite && out.chosenDomain) {
       const topCand = out.candidates[0];
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET
           website = ?,
           domain = ?,
@@ -700,7 +699,7 @@ async function persistDiscoveryOutcome(
         ]
       );
     } else if (out.status === 'needs_review') {
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET
           website_discovery_status = 'needs_review',
           website_discovery_query = COALESCE(?, website_discovery_query),
@@ -716,7 +715,7 @@ async function persistDiscoveryOutcome(
         [searchQuery, out.sourceResultUrl || null, now, out.companyId]
       );
     } else if (out.status === 'failed') {
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET
           website_discovery_status = 'failed',
           website_discovery_query = COALESCE(?, website_discovery_query),
@@ -727,7 +726,7 @@ async function persistDiscoveryOutcome(
         [searchQuery, out.errorMessage || 'Discovery failed', now, out.companyId]
       );
     } else {
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET
           website_discovery_status = 'none_found',
           website_discovery_query = COALESCE(?, website_discovery_query),
@@ -903,24 +902,24 @@ export async function resolveWebsiteCandidate(
     return { ok: true, status: 'rejected' };
   }
 
-  await withDbTransaction(db, async () => {
-    await db.run(
+  await withDbTransaction(db, async (tx) => {
+    await tx.run(
       `UPDATE website_candidates SET verification_status = 'confirmed', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [reviewedBy, candidateId]
     );
-    await db.run(
+    await tx.run(
       `UPDATE website_candidates SET verification_status = 'rejected', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
        WHERE company_id = ? AND id != ? AND verification_status IN ('needs_review', 'pending')`,
       [reviewedBy, cand.company_id, candidateId]
     );
-    await db.run(
+    await tx.run(
       `UPDATE businesses SET
         website = ?,
         domain = ?,
         website_discovery_status = 'confirmed',
         website_discovery_source = ?,
         website_discovery_confidence = ?,
-        website_discovery_source_url = COALESCE(?, ?),
+        website_discovery_source_url = ?,
         website_discovery_error = NULL,
         website_discovered_at = CURRENT_TIMESTAMP,
         qualification_status = CASE
@@ -934,8 +933,7 @@ export async function resolveWebsiteCandidate(
         cand.normalized_domain,
         cand.discovery_source,
         cand.discovery_confidence,
-        cand.source_result_url || null,
-        cand.website_url,
+        cand.source_result_url || cand.website_url,
         cand.company_id
       ]
     );

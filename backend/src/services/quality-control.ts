@@ -1,4 +1,4 @@
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { evaluateCompanyQualification } from './validation-qualification';
 
 export type QcReportCategory =

@@ -1,4 +1,4 @@
-import { Database } from 'sqlite';
+import { Database, sqlUtcTodayPredicate } from '../db';
 
 export type IntegrationProvider = 'apollo' | 'gemini' | 'groq' | 'claude';
 
@@ -77,7 +77,7 @@ export async function getProviderUsageToday(
          COALESCE(SUM(CASE WHEN dry_run = 0 THEN COALESCE(estimated_cost_usd, 0) ELSE 0 END), 0) as est_spend,
          SUM(CASE WHEN dry_run = 0 AND actual_cost_usd IS NOT NULL THEN actual_cost_usd ELSE NULL END) as actual_spend
        FROM apollo_usage_logs
-       WHERE date(request_timestamp) = date('now') AND dry_run = 0`
+       WHERE ${sqlUtcTodayPredicate(db.dialect, 'request_timestamp')} AND dry_run = 0`
     );
 
     const estSpend = Number(row?.est_spend || 0);
@@ -106,7 +106,7 @@ export async function getProviderUsageToday(
        COALESCE(SUM(CASE WHEN dry_run = 0 THEN output_tokens ELSE 0 END), 0) as output_tokens,
        COALESCE(SUM(CASE WHEN dry_run = 0 THEN cost_usd ELSE 0 END), 0) as est_spend
      FROM ai_usage_logs
-     WHERE provider = ? AND date(created_at) = date('now') AND dry_run = 0`,
+     WHERE provider = ? AND ${sqlUtcTodayPredicate(db.dialect, 'created_at')} AND dry_run = 0`,
     [provider]
   );
 

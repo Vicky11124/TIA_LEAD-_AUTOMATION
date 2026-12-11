@@ -1,5 +1,5 @@
 import { Router, Request, Response } from 'express';
-import { getDb } from '../db';
+import { getDb, isUniqueConstraintError } from '../db';
 import { getAllowedImportDir, listAllowedImportFiles, resolveSafeImportPath } from '../utils/safe-path';
 import {
   listCountries,
@@ -108,7 +108,7 @@ export function createStage2Router(): Router {
       const created = await createIndustry(db, { code, name, description, keywords, mappings });
       res.status(201).json(created);
     } catch (err: any) {
-      const status = String(err?.message || '').includes('UNIQUE') ? 409 : 400;
+      const status = isUniqueConstraintError(err) ? 409 : 400;
       res.status(status).json({ error: err?.message || 'Failed to create industry' });
     }
   });
@@ -302,7 +302,7 @@ export function createStage2Router(): Router {
       }
       if (req.query.q) {
         const q = `%${String(req.query.q).trim()}%`;
-        conds.push('(name LIKE ? OR domain LIKE ? OR registration_number LIKE ? OR city LIKE ?)');
+        conds.push('(LOWER(name) LIKE LOWER(?) OR LOWER(COALESCE(domain, \'\')) LIKE LOWER(?) OR LOWER(COALESCE(registration_number, \'\')) LIKE LOWER(?) OR LOWER(COALESCE(city, \'\')) LIKE LOWER(?))');
         params.push(q, q, q, q);
       }
 

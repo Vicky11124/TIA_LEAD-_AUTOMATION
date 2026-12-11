@@ -156,7 +156,11 @@ export async function collectFromGooglePlacesApi(
       // Save to SQLite google_places_cache
       if (placeId) {
         await db.run(
-          `INSERT OR REPLACE INTO google_places_cache (place_id, data, created_at) VALUES (?, ?, CURRENT_TIMESTAMP)`,
+          `INSERT INTO google_places_cache (place_id, data, created_at)
+           VALUES (?, ?, CURRENT_TIMESTAMP)
+           ON CONFLICT(place_id) DO UPDATE SET
+             data = excluded.data,
+             created_at = CURRENT_TIMESTAMP`,
           [placeId, JSON.stringify(business)]
         ).catch(() => {});
       }

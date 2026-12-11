@@ -1,4 +1,4 @@
-import { Database } from 'sqlite';
+import { Database } from '../db';
 
 export interface CountryRecord {
   code: string;
@@ -187,8 +187,12 @@ export async function addIndustryMapping(
   }
 
   await db.run(
-    `INSERT OR REPLACE INTO industry_mappings (industry_code, mapping_type, source_pattern, source_label, priority)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO industry_mappings (industry_code, mapping_type, source_pattern, source_label, priority)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(mapping_type, LOWER(source_pattern)) DO UPDATE SET
+       industry_code = excluded.industry_code,
+       source_label = excluded.source_label,
+       priority = excluded.priority`,
     [industryCode, mappingType, sourcePattern, input.sourceLabel?.trim() || null, input.priority ?? 50]
   );
 

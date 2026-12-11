@@ -1,5 +1,5 @@
 import dns from 'dns';
-import { Database } from 'sqlite';
+import { Database, withDbTransaction } from '../db';
 import {
   classifyEmail,
   isEmailDomainConsistent
@@ -456,34 +456,29 @@ export async function resolveContactCandidate(
     return { ok: true, status: 'rejected' };
   }
 
-  await db.exec('BEGIN IMMEDIATE');
-  try {
-    await db.run(
+  await withDbTransaction(db, async (tx) => {
+    await tx.run(
       `UPDATE contact_points SET is_selected = 0 WHERE company_id = ? AND point_type = ?`,
       [cp.company_id, cp.point_type]
     );
     const approveException = cp.domain_consistent === 0 ? 1 : Number(cp.exception_approved || 0);
     const excText = approveException ? (exceptionReason || 'Documented exception approved by operator') : cp.exception_reason;
-    await db.run(
+    await tx.run(
       `UPDATE contact_points SET review_status = 'accepted', is_selected = 1, exception_approved = ?, exception_reason = ? WHERE id = ?`,
       [approveException, excText || null, contactPointId]
     );
     if (cp.point_type === 'general_email') {
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET general_email = ?, email = ?, contact_source_url = COALESCE(?, contact_source_url), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [cp.value, cp.value, cp.source_url, cp.company_id]
       );
     } else if (cp.point_type === 'main_phone') {
-      await db.run(
+      await tx.run(
         `UPDATE businesses SET main_phone = ?, phone = ?, contact_source_url = COALESCE(?, contact_source_url), updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
         [cp.normalized_value || cp.value, cp.normalized_value || cp.value, cp.source_url, cp.company_id]
       );
     }
-    await db.exec('COMMIT');
-  } catch (err) {
-    await db.exec('ROLLBACK').catch(() => {});
-    throw err;
-  }
+  });
 
   await evaluateCompanyQualification(db, cp.company_id);
   return { ok: true, status: 'accepted' };

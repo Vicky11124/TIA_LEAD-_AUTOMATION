@@ -1,6 +1,6 @@
 import axios from 'axios';
 import * as cheerio from 'cheerio';
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { extractContactsFromHtml, saveExtractedContacts } from '../extraction/contact-extractor';
 
 export interface HttpFetchResponse {
@@ -503,8 +503,9 @@ async function executeProcessingJob(
 
       if (!isAllowedByRobots(checkpoint.robots, item.normalizedUrl)) {
         await db.run(
-          `INSERT OR IGNORE INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
-           VALUES (?, ?, ?, ?, ?, 'skipped_robots', 'Disallowed by robots.txt')`,
+          `INSERT INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
+           VALUES (?, ?, ?, ?, ?, 'skipped_robots', 'Disallowed by robots.txt')
+           ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
           [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth]
         );
         continue;
@@ -512,8 +513,9 @@ async function executeProcessingJob(
 
       if (isRestrictedPath(item.normalizedUrl) || hasRestrictedExtension(item.normalizedUrl)) {
         await db.run(
-          `INSERT OR IGNORE INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
-           VALUES (?, ?, ?, ?, ?, 'skipped_restricted', 'Skipped restricted/non-HTML path')`,
+          `INSERT INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
+           VALUES (?, ?, ?, ?, ?, 'skipped_restricted', 'Skipped restricted/non-HTML path')
+           ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
           [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth]
         );
         continue;
@@ -533,8 +535,9 @@ async function executeProcessingJob(
         if (resp.status >= 400 || !resp.body) {
           pagesFailed++;
           await db.run(
-            `INSERT OR IGNORE INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, http_status, content_bytes, error_message)
-             VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)`,
+            `INSERT INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, http_status, content_bytes, error_message)
+             VALUES (?, ?, ?, ?, ?, 'failed', ?, ?, ?)
+             ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
             [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth, resp.status, bytes, `HTTP ${resp.status}`]
           );
           await db.run(
@@ -546,8 +549,9 @@ async function executeProcessingJob(
 
         if (detectCaptchaOrLoginGate(resp.body)) {
           await db.run(
-            `INSERT OR IGNORE INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, http_status, content_bytes, error_message)
-             VALUES (?, ?, ?, ?, ?, 'skipped_restricted', ?, ?, 'CAPTCHA or login gate detected')`,
+            `INSERT INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, http_status, content_bytes, error_message)
+             VALUES (?, ?, ?, ?, ?, 'skipped_restricted', ?, ?, 'CAPTCHA or login gate detected')
+             ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
             [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth, resp.status, bytes]
           );
           continue;
@@ -566,9 +570,10 @@ async function executeProcessingJob(
         totalPhones += saved.phonesSaved;
 
         await db.run(
-          `INSERT OR IGNORE INTO crawl_pages (
+          `INSERT INTO crawl_pages (
             crawl_job_id, company_id, url, normalized_url, depth, status, http_status, content_bytes, emails_extracted, phones_extracted
-          ) VALUES (?, ?, ?, ?, ?, 'fetched', ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, 'fetched', ?, ?, ?, ?)
+          ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
           [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth, resp.status, bytes, saved.emailsSaved, saved.phonesSaved]
         );
 
@@ -609,8 +614,9 @@ async function executeProcessingJob(
       } catch (err: any) {
         pagesFailed++;
         await db.run(
-          `INSERT OR IGNORE INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
-           VALUES (?, ?, ?, ?, ?, 'failed', ?)`,
+          `INSERT INTO crawl_pages (crawl_job_id, company_id, url, normalized_url, depth, status, error_message)
+           VALUES (?, ?, ?, ?, ?, 'failed', ?)
+           ON CONFLICT (crawl_job_id, normalized_url) DO NOTHING`,
           [cj.id, cj.company_id, item.url, item.normalizedUrl, item.depth, err?.message || 'Fetch error']
         );
         await db.run(
@@ -702,12 +708,11 @@ export async function startCrawlJob(
     throw new Error('No companies with confirmed official websites found to crawl');
   }
 
-  const jobRes = await db.run(
+  const processingJobId = await db.insertReturningId(
     `INSERT INTO processing_jobs (job_type, status, config_json, total_items, started_at)
      VALUES ('website_crawl', 'running', ?, ?, CURRENT_TIMESTAMP)`,
     [JSON.stringify(config), companies.length]
   );
-  const processingJobId = jobRes.lastID!;
 
   for (const c of companies) {
     await db.run(

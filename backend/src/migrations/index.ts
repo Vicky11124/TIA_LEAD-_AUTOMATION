@@ -1,10 +1,13 @@
 import crypto from 'crypto';
-import { Database } from 'sqlite';
+import type { AppDatabase } from '../db';
+import { PG_MIGRATIONS } from './pg-migrations';
+
+export type Database = AppDatabase;
 
 export interface Migration {
   version: number;
   name: string;
-  up: (db: Database) => Promise<void>;
+  up: (db: AppDatabase) => Promise<void>;
 }
 
 export interface AppliedMigration {
@@ -1101,7 +1104,7 @@ export const MIGRATIONS: Migration[] = [
   }
 ];
 
-function computeChecksum(migration: Migration): string {
+function computeChecksum(migration: { version: number; name: string; up: (db: AppDatabase) => Promise<void> }): string {
   return crypto
     .createHash('sha256')
     .update(`${migration.version}:${migration.name}:${migration.up.toString()}`)
@@ -1109,22 +1112,35 @@ function computeChecksum(migration: Migration): string {
     .slice(0, 16);
 }
 
-export async function runMigrations(db: Database): Promise<AppliedMigration[]> {
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS schema_migrations (
-      version INTEGER PRIMARY KEY,
-      name TEXT NOT NULL,
-      checksum TEXT NOT NULL,
-      applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
+export async function runMigrations(db: AppDatabase): Promise<AppliedMigration[]> {
+  if (db.dialect === 'postgres') {
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        applied_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+  } else {
+    await db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        applied_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
+  }
 
   const applied = await db.all<AppliedMigration[]>(
     `SELECT version, name, checksum, applied_at FROM schema_migrations ORDER BY version ASC`
   );
   const appliedMap = new Map<number, AppliedMigration>(applied.map((m) => [m.version, m]));
 
-  for (const migration of MIGRATIONS) {
+  const migrationsToRun = db.dialect === 'postgres' ? PG_MIGRATIONS : MIGRATIONS;
+
+  for (const migration of migrationsToRun) {
     const checksum = computeChecksum(migration);
     const existing = appliedMap.get(migration.version);
     if (existing) {
@@ -1136,18 +1152,13 @@ export async function runMigrations(db: Database): Promise<AppliedMigration[]> {
       continue;
     }
 
-    await db.exec('BEGIN IMMEDIATE');
-    try {
-      await migration.up(db);
-      await db.run(
+    await db.withTransaction(async (tx) => {
+      await migration.up(tx);
+      await tx.run(
         `INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)`,
         [migration.version, migration.name, checksum]
       );
-      await db.exec('COMMIT');
-    } catch (err) {
-      await db.exec('ROLLBACK').catch(() => {});
-      throw err;
-    }
+    });
   }
 
   return db.all<AppliedMigration[]>(

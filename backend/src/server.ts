@@ -11,7 +11,9 @@ import {
   closeDb,
   resolveDataDir,
   resolveExportsDir,
-  resolveBackupsDir
+  resolveBackupsDir,
+  sqlNowMinusHours,
+  withDbTransaction
 } from './db';
 import { collectFromGooglePlacesApi } from './collectors/google-places-api';
 import { collectFromGoogleMaps } from './collectors/google-maps';
@@ -94,6 +96,7 @@ const healthHandler = async (_req: Request, res: Response) => {
     const countRow = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM businesses');
     res.json({
       status: 'ok',
+      dialect: dbStatus.dialect,
       journal_mode: dbStatus.journal_mode,
       migration_version: dbStatus.migrations.length > 0 ? dbStatus.migrations[dbStatus.migrations.length - 1].version : 0,
       migrations_applied: dbStatus.migrations.length,
@@ -120,9 +123,9 @@ app.get('/api/businesses', async (req: Request, res: Response) => {
     const filterPhone = req.query.filterPhone === 'true';
 
     const conditions: string[] = [];
-    if (filterEmail) conditions.push('email IS NOT NULL AND email != ""');
-    if (filterWebsite) conditions.push('website IS NOT NULL AND website != ""');
-    if (filterPhone) conditions.push('phone IS NOT NULL AND phone != ""');
+    if (filterEmail) conditions.push("email IS NOT NULL AND email != ''");
+    if (filterWebsite) conditions.push("website IS NOT NULL AND website != ''");
+    if (filterPhone) conditions.push("phone IS NOT NULL AND phone != ''");
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const orderMap: Record<string, string> = { lead_score: 'lead_score DESC', name: 'name ASC', rating: 'rating DESC' };
@@ -144,7 +147,7 @@ app.get('/api/businesses/search', async (req: Request, res: Response) => {
     const q = req.query.q as string;
     if (!q) { res.status(400).json({ error: 'Search query required' }); return; }
     const businesses = await db.all(
-      `SELECT * FROM businesses WHERE name LIKE ? OR city LIKE ? OR category LIKE ? ORDER BY lead_score DESC LIMIT 100`,
+      `SELECT * FROM businesses WHERE LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(COALESCE(city, '')) LIKE LOWER(?) OR LOWER(COALESCE(category, '')) LIKE LOWER(?) ORDER BY lead_score DESC LIMIT 100`,
       [`%${q}%`, `%${q}%`, `%${q}%`]
     );
     res.json(businesses);
@@ -213,8 +216,8 @@ app.get('/api/export/excel', async (req: Request, res: Response) => {
     const filterEmail = req.query.filterEmail === 'true';
     const filterWebsite = req.query.filterWebsite === 'true';
     const conditions: string[] = [];
-    if (filterEmail) conditions.push('email IS NOT NULL AND email != ""');
-    if (filterWebsite) conditions.push('website IS NOT NULL AND website != ""');
+    if (filterEmail) conditions.push("email IS NOT NULL AND email != ''");
+    if (filterWebsite) conditions.push("website IS NOT NULL AND website != ''");
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const businesses = await db.all(`SELECT * FROM businesses ${where} ORDER BY lead_score DESC`);
     const buffer = getExcelFileBuffer(businesses);
@@ -232,8 +235,8 @@ app.get('/api/export/csv', async (req: Request, res: Response) => {
     const filterEmail = req.query.filterEmail === 'true';
     const filterWebsite = req.query.filterWebsite === 'true';
     const conditions: string[] = [];
-    if (filterEmail) conditions.push('email IS NOT NULL AND email != ""');
-    if (filterWebsite) conditions.push('website IS NOT NULL AND website != ""');
+    if (filterEmail) conditions.push("email IS NOT NULL AND email != ''");
+    if (filterWebsite) conditions.push("website IS NOT NULL AND website != ''");
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const businesses = await db.all(`SELECT * FROM businesses ${where} ORDER BY lead_score DESC`);
 
@@ -275,8 +278,21 @@ app.get('/api/export/csv', async (req: Request, res: Response) => {
 app.post('/api/clear', async (req: Request, res: Response) => {
   try {
     const db = getDb();
-    await db.run('DELETE FROM businesses');
-    await db.run('DELETE FROM google_places_cache');
+    await withDbTransaction(db, async (tx) => {
+      await tx.run('DELETE FROM verification_logs');
+      await tx.run('DELETE FROM merge_decisions');
+      await tx.run('DELETE FROM crawl_pages');
+      await tx.run('DELETE FROM crawl_jobs');
+      await tx.run('DELETE FROM website_discovery_logs');
+      await tx.run('DELETE FROM website_candidates');
+      await tx.run('DELETE FROM apollo_usage_logs');
+      await tx.run('DELETE FROM enrichment_jobs');
+      await tx.run('DELETE FROM contact_points');
+      await tx.run('DELETE FROM contacts');
+      await tx.run('DELETE FROM source_records');
+      await tx.run('DELETE FROM businesses');
+      await tx.run('DELETE FROM google_places_cache');
+    });
     res.json({ status: 'cleared' });
   } catch (error) {
     res.status(500).json({ error: 'Clear failed' });
@@ -476,7 +492,7 @@ async function runScraper(scrapingRequest: ScrapingRequest) {
         if (!business.website) return;
 
         const cached = await db.get(
-          `SELECT * FROM website_cache WHERE url = ? AND analyzed_at > datetime('now', '-24 hours')`,
+          `SELECT * FROM website_cache WHERE url = ? AND analyzed_at > ${sqlNowMinusHours(db.dialect, 24)}`,
           [business.website]
         ).catch(() => null);
 
@@ -502,8 +518,17 @@ async function runScraper(scrapingRequest: ScrapingRequest) {
             business.seo_score = analysis.seo_score;
             websitesAnalyzed++;
             await db.run(
-              `INSERT OR REPLACE INTO website_cache (url, https_enabled, load_time_ms, mobile_friendly, ui_score, performance_score, seo_score, analyzed_at) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-              [business.website, analysis.https_enabled, analysis.load_time_ms, analysis.mobile_friendly, analysis.ui_score, analysis.performance_score, analysis.seo_score]
+              `INSERT INTO website_cache (url, https_enabled, load_time_ms, mobile_friendly, ui_score, performance_score, seo_score, analyzed_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(url) DO UPDATE SET
+                 https_enabled = excluded.https_enabled,
+                 load_time_ms = excluded.load_time_ms,
+                 mobile_friendly = excluded.mobile_friendly,
+                 ui_score = excluded.ui_score,
+                 performance_score = excluded.performance_score,
+                 seo_score = excluded.seo_score,
+                 analyzed_at = CURRENT_TIMESTAMP`,
+              [business.website, Boolean(analysis.https_enabled), analysis.load_time_ms, Boolean(analysis.mobile_friendly), analysis.ui_score, analysis.performance_score, analysis.seo_score]
             ).catch(() => {});
           }
           if (email) { business.email = email; emailsFound++; }
@@ -606,15 +631,18 @@ async function saveBusinessToDb(db: any, business: Business): Promise<void> {
       );
     }
 
+    const httpsBool = business.https_enabled === undefined || business.https_enabled === null ? null : Boolean(business.https_enabled);
+    const mobileBool = business.mobile_friendly === undefined || business.mobile_friendly === null ? null : Boolean(business.mobile_friendly);
+
     if (existing) {
       await db.run(
         `UPDATE businesses SET google_place_id=?, category=?, description=?, phone=?, email=?, website=?, address=?, city=?, state=?, zip=?, country=?, rating=?, review_count=?, google_maps_url=?, https_enabled=?, load_time_ms=?, mobile_friendly=?, ui_score=?, performance_score=?, seo_score=?, lead_score=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`,
-        [business.google_place_id, business.category, business.description, business.phone, business.email, business.website, business.address, business.city, business.state, business.zip, business.country, business.rating, business.review_count, business.google_maps_url, business.https_enabled, business.load_time_ms, business.mobile_friendly, business.ui_score, business.performance_score, business.seo_score, business.lead_score, existing.id]
+        [business.google_place_id ?? null, business.category ?? null, business.description ?? null, business.phone ?? null, business.email ?? null, business.website ?? null, business.address ?? null, business.city ?? null, business.state ?? null, business.zip ?? null, business.country ?? null, business.rating ?? null, business.review_count ?? null, business.google_maps_url ?? null, httpsBool, business.load_time_ms ?? null, mobileBool, business.ui_score ?? null, business.performance_score ?? null, business.seo_score ?? null, business.lead_score ?? null, existing.id]
       );
     } else {
       await db.run(
         `INSERT INTO businesses (google_place_id, name, category, description, phone, email, website, address, city, state, zip, country, rating, review_count, google_maps_url, https_enabled, load_time_ms, mobile_friendly, ui_score, performance_score, seo_score, lead_score, source) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        [business.google_place_id, business.name, business.category, business.description, business.phone, business.email, business.website, business.address, business.city, business.state, business.zip, business.country, business.rating, business.review_count, business.google_maps_url, business.https_enabled, business.load_time_ms, business.mobile_friendly, business.ui_score, business.performance_score, business.seo_score, business.lead_score, business.source]
+        [business.google_place_id ?? null, business.name, business.category ?? null, business.description ?? null, business.phone ?? null, business.email ?? null, business.website ?? null, business.address ?? null, business.city ?? null, business.state ?? null, business.zip ?? null, business.country ?? null, business.rating ?? null, business.review_count ?? null, business.google_maps_url ?? null, httpsBool, business.load_time_ms ?? null, mobileBool, business.ui_score ?? null, business.performance_score ?? null, business.seo_score ?? null, business.lead_score ?? null, business.source ?? null]
       );
     }
   } catch (error) {

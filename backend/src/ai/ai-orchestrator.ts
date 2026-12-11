@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { normalizeEmail, normalizePhone } from '../normalization/normalizer';
 import {
   checkAndAuthorizeRequest,

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import { Database } from 'sqlite';
+import { Database } from '../db';
 import { classifyEmail, isEmailDomainConsistent } from '../extraction/contact-extractor';
 import {
   normalizeCountry,
@@ -86,8 +86,9 @@ function extractDisclosedCredits(resp: ApolloHttpResponse): number | null {
 
 async function ensureApolloSourceId(db: Database): Promise<number> {
   await db.run(
-    `INSERT OR IGNORE INTO data_sources (code, name, source_type, license_notice, is_enabled)
-     VALUES ('apollo', 'Apollo.io API', 'enrichment_api', 'Commercial API usage subject to Apollo.io Terms of Service and plan restrictions.', 1)`
+    `INSERT INTO data_sources (code, name, source_type, license_notice, is_enabled)
+     VALUES ('apollo', 'Apollo.io API', 'enrichment_api', 'Commercial API usage subject to Apollo.io Terms of Service and plan restrictions.', 1)
+     ON CONFLICT (code) DO NOTHING`
   );
   const row = await db.get<{ id: number }>(`SELECT id FROM data_sources WHERE code = 'apollo'`);
   return row!.id;
@@ -528,12 +529,11 @@ export async function enrichCompaniesWithApollo(
     };
   }
 
-  const jobRes = await db.run(
+  const processingJobId = await db.insertReturningId(
     `INSERT INTO processing_jobs (job_type, status, total_items, started_at, config_json)
      VALUES ('apollo_enrichment', 'running', ?, CURRENT_TIMESTAMP, ?)`,
     [companies.length, JSON.stringify({ includeDecisionMakers: Boolean(options.includeDecisionMakers), dryRun: options.dryRun })]
   );
-  const processingJobId = jobRes.lastID!;
   const apolloSourceId = await ensureApolloSourceId(db);
 
   let processed = 0;

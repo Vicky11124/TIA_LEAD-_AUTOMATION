@@ -239,7 +239,7 @@ test('Verifier.1: Recommendation-only verification scores CH matches, trading na
     // Existing confirmed website protection prevents overwrite without explicit authorizeOverwrite
     const duplicateExtraCand = await db.insertReturningId(
       `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status, verification_score, recommended_decision, verification_explanation_json)
-       VALUES (?, 'https://crown-other.co.uk', 'crown-other.co.uk', 'tavily', 0.90, 'needs_review', 92, 'auto_approve_recommended', '{"hasStrongIdentityEvidence":true,"isThirdPartyOrParked":false,"contradictions":[]}')`,
+       VALUES (?, 'https://crown-other.co.uk', 'crown-other.co.uk', 'tavily', 0.90, 'needs_review', 92, 'auto_approve_recommended', '{"hasStrongIdentityEvidence":true,"independentDomainOwnership":true,"domainClassification":"official_website","isThirdPartyOrParked":false,"contradictions":[]}')`,
       [c1]
     );
     await assert.rejects(
@@ -344,6 +344,159 @@ test('Verifier.2: Auto-Verify API toggle defaults disabled and enables automatic
     assert.equal(await getAutoVerifySetting(db), false);
   } finally {
     if (srv) await new Promise<void>((r) => srv!.close(() => r()));
+    await closeDb();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Verifier.3: Directory/registry false-positive safeguards, no-reg qualification, similar names, and CAPTCHA handling', async () => {
+  const tmpDir = makeTempDir('tia-verify-3-');
+  const dbPath = path.join(tmpDir, 'verify3.db');
+
+  try {
+    const db = await initializeDb(dbPath);
+
+    // Case A: Exact reg # + legal name + postcode on jars.lt and businessnetwork.co.uk -> MUST reject_recommended
+    const tinonino = await db.insertReturningId(
+      `INSERT INTO businesses (name, registration_number, address, city, zip, country_code, source)
+       VALUES ('TINONINO LTD.', '10718325', '45 Stockbreach Road', 'London', 'AL10 0BB', 'GB', 'companies_house')`
+    );
+    const jarsCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://jars.lt/ru/company/uk/10718325-tinonino-ltd', 'jars.lt', 'tavily', 0.85, 'needs_review')`,
+      [tinonino]
+    );
+
+    const allRound = await db.insertReturningId(
+      `INSERT INTO businesses (name, registration_number, address, city, zip, country_code, sic_codes, source)
+       VALUES ('ALL ROUND BUILDING LIMITED', '10358975', 'Sidcup', 'London', 'DA15 8DJ', 'GB', '41202', 'companies_house')`
+    );
+    const bnCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://businessnetwork.co.uk/company/10358975', 'businessnetwork.co.uk', 'tavily', 0.85, 'needs_review')`,
+      [allRound]
+    );
+
+    // Case B: Unseen/arbitrary third-party registry mirror with exact reg # + postcode + legal name -> MUST reject_recommended
+    const unseenCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://unseen-uk-mirror.example/company/10358975', 'unseen-uk-mirror.example', 'tavily', 0.90, 'needs_review')`,
+      [allRound]
+    );
+
+    // Case C: Genuine company website WITHOUT published registration number -> MUST still qualify (>= 85 auto_approve_recommended)
+    const oakwood = await db.insertReturningId(
+      `INSERT INTO businesses (name, registration_number, address, city, zip, country_code, sic_codes, source)
+       VALUES ('OAKWOOD BAKERY LIMITED', '12345678', '14 High Street', 'Bristol', 'BS1 2AA', 'GB', '56101', 'companies_house')`
+    );
+    const oakwoodCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://oakwoodbakery.co.uk', 'oakwoodbakery.co.uk', 'tavily', 0.70, 'needs_review')`,
+      [oakwood]
+    );
+
+    // Case D: Similar company name without identity evidence -> CANNOT auto-approve
+    const brightPath = await db.insertReturningId(
+      `INSERT INTO businesses (name, registration_number, city, zip, country_code, source)
+       VALUES ('BRIGHTPATH ADVISORY LIMITED', '11998877', 'Leeds', 'LS1 4DY', 'GB', 'companies_house')`
+    );
+    const similarCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://brightpathsolutions.co.uk', 'brightpathsolutions.co.uk', 'tavily', 0.88, 'needs_review')`,
+      [brightPath]
+    );
+
+    // Case E: CAPTCHA gate -> verification_failed
+    const captchaCand = await db.insertReturningId(
+      `INSERT INTO website_candidates (company_id, website_url, normalized_domain, discovery_source, discovery_confidence, verification_status)
+       VALUES (?, 'https://captchagated.co.uk', 'captchagated.co.uk', 'tavily', 0.75, 'needs_review')`,
+      [brightPath]
+    );
+
+    const mockFetcher: HttpFetcher = async (url) => {
+      if (url.endsWith('/robots.txt')) return { status: 404, headers: {}, body: '' };
+      if (url.includes('unseen-uk-mirror.example')) {
+        return {
+          status: 200,
+          headers: {},
+          body: `<html><head><title>ALL ROUND BUILDING LIMITED | Company Profile | Unseen Mirror</title></head>
+                 <body><h1>ALL ROUND BUILDING LIMITED (10358975)</h1>
+                 <p>Incorporation Date: 2016. Active Private Limited Company. Filing history &amp; confirmation statement.</p>
+                 <p>Registered at DA15 8DJ. Contact: support@unseen-uk-mirror.example Tel: +442071112222</p></body></html>`
+        };
+      }
+      if (url.includes('oakwoodbakery.co.uk')) {
+        return {
+          status: 200,
+          headers: {},
+          body: `<html><head><title>Oakwood Bakery Limited — Artisan Bakery &amp; Cafe</title>
+                 <meta name="description" content="Fresh bakery and restaurant in Bristol UK."></head>
+                 <body><h1>Oakwood Bakery Limited</h1>
+                 <p>Visit us at 14 High Street, Bristol BS1 2AA.</p>
+                 <a href="mailto:hello@oakwoodbakery.co.uk">hello@oakwoodbakery.co.uk</a>
+                 <a href="tel:+441174960123">0117 496 0123</a></body></html>`
+        };
+      }
+      if (url.includes('brightpathsolutions.co.uk')) {
+        return {
+          status: 200,
+          headers: {},
+          body: `<html><head><title>Brightpath Software Solutions</title></head>
+                 <body><h1>Brightpath Digital Tools</h1><p>Cloud software platform in Manchester.</p></body></html>`
+        };
+      }
+      if (url.includes('captchagated.co.uk')) {
+        return {
+          status: 200,
+          headers: {},
+          body: `<html><body><div class="cf-turnstile">Verify you are human</div></body></html>`
+        };
+      }
+      return { status: 404, headers: {}, body: '' };
+    };
+
+    const res = await verifyWebsiteCandidates(db, {
+      limit: 10,
+      applyAutoDecisions: false,
+      httpFetcher: mockFetcher,
+      delayMsPerDomain: 0
+    });
+    const byId = new Map(res.items.map((i) => [i.candidateId, i]));
+
+    // A: Known directories rejected
+    const rJars = byId.get(jarsCand)!;
+    assert.equal(rJars.recommendedDecision, 'reject_recommended');
+    assert.equal(rJars.domainClassification, 'directory_or_registry');
+    assert.ok((rJars.score ?? 100) < 60);
+
+    const rBn = byId.get(bnCand)!;
+    assert.equal(rBn.recommendedDecision, 'reject_recommended');
+    assert.equal(rBn.domainClassification, 'directory_or_registry');
+    assert.ok((rBn.score ?? 100) < 60);
+
+    // B: Unseen registry mirror rejected
+    const rUnseen = byId.get(unseenCand)!;
+    assert.equal(rUnseen.recommendedDecision, 'reject_recommended');
+    assert.equal(rUnseen.domainClassification, 'directory_or_registry');
+    assert.equal(rUnseen.independentDomainOwnership, false);
+
+    // C: Genuine company site WITHOUT reg # still qualifies >= 85
+    const rOak = byId.get(oakwoodCand)!;
+    assert.equal(rOak.recommendedDecision, 'auto_approve_recommended');
+    assert.equal(rOak.domainClassification, 'official_website');
+    assert.equal(rOak.independentDomainOwnership, true);
+    assert.ok((rOak.score ?? 0) >= 85);
+
+    // D: Similar name without identity/ownership cannot auto-approve
+    const rSim = byId.get(similarCand)!;
+    assert.notEqual(rSim.recommendedDecision, 'auto_approve_recommended');
+    assert.ok((rSim.score ?? 100) < 85);
+
+    // E: CAPTCHA gate flagged verification_failed
+    const rCap = byId.get(captchaCand)!;
+    assert.equal(rCap.recommendedDecision, 'verification_failed');
+    assert.match(rCap.errorMessage || '', /CAPTCHA/i);
+  } finally {
     await closeDb();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

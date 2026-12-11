@@ -851,7 +851,20 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
                       <tr>
                         <td colSpan={7} style={{ background: '#f8fafc', fontSize: '0.78rem', padding: '0.75rem' }}>
                           <div>
+                            <strong>Domain Classification:</strong>{' '}
+                            <code>{explanation.domainClassification || 'unverified_domain'}</code>{' '}
+                            {explanation.domainClassificationReason ? `— ${explanation.domainClassificationReason}` : ''}
+                          </div>
+                          <div style={{ marginTop: '0.2rem' }}>
+                            <strong>Independent Domain Ownership:</strong> {explanation.independentDomainOwnership ? 'Yes' : 'No'} |{' '}
                             <strong>Strong Identity Evidence:</strong> {explanation.hasStrongIdentityEvidence ? 'Yes' : 'No'} |{' '}
+                            {explanation.subScores && (
+                              <>
+                                <strong>Sub-Scores:</strong> Ownership {explanation.subScores.domainOwnership}/35, Identity{' '}
+                                {explanation.subScores.identityMatch}/45, Usability &amp; Contacts{' '}
+                                {explanation.subScores.usabilityAndContacts}/20 |{' '}
+                              </>
+                            )}
                             <strong>Verified At:</strong> {wc.verified_at || '—'}
                           </div>
                           {explanation.contradictions?.length > 0 && (

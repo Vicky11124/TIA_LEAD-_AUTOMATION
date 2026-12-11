@@ -50,6 +50,12 @@ export interface ExtractedSiteIdentity {
   businessDescriptions: string[];
 }
 
+export type DomainClassification =
+  | 'official_website'
+  | 'directory_or_registry'
+  | 'parked_or_social'
+  | 'unverified_domain';
+
 export interface CandidateVerificationOutcome {
   candidateId: number;
   companyId: number;
@@ -58,6 +64,14 @@ export interface CandidateVerificationOutcome {
   normalizedDomain: string;
   score: number | null;
   recommendedDecision: VerificationDecision;
+  domainClassification: DomainClassification;
+  domainClassificationReason: string;
+  independentDomainOwnership: boolean;
+  subScores: {
+    domainOwnership: number;
+    identityMatch: number;
+    usabilityAndContacts: number;
+  };
   autoAppliedAction: 'none' | 'approved' | 'rejected' | 'skipped_existing_website';
   hasStrongIdentityEvidence: boolean;
   isThirdPartyOrParked: boolean;
@@ -100,7 +114,23 @@ const DISALLOWED_VERIFICATION_DOMAINS = new Set([
   'ebay.co.uk',
   'ebay.com',
   'amazon.co.uk',
-  'amazon.com'
+  'amazon.com',
+  'jars.lt',
+  'businessnetwork.co.uk',
+  'bymetric.com',
+  'businesseslist.co.uk',
+  'tinytax.co.uk',
+  'companyshark.co.uk',
+  'ouridea.ai',
+  'directory.ouridea.ai',
+  'companypulse.co.uk',
+  'rooplex.co.uk',
+  'fileclerk.co.uk',
+  'tracxn.com',
+  'sponsorsearch.co.uk',
+  'samatalent.com',
+  'companiesiq.co.uk',
+  'tavily.com'
 ]);
 
 const GENERIC_COMPANY_TOKENS = new Set([
@@ -418,9 +448,11 @@ export function extractPublicCompanyIdentityFromPages(
 function detectContentDisallowedSite(
   candidateUrl: string,
   domain: string,
+  companyName: string,
+  expectedRegNumber: string | null | undefined,
   pages: Array<{ url: string; status: number; html: string }>,
   identity: ExtractedSiteIdentity
-): { flagged: boolean; reason?: string } {
+): { flagged: boolean; kind?: DomainClassification; reason?: string } {
   const combinedHtml = pages.map((p) => p.html).join('\n');
   const $ = cheerio.load(combinedHtml);
   $('script, style, noscript, svg').remove();
@@ -432,20 +464,53 @@ function detectContentDisallowedSite(
     /domain is for sale|buy this domain|this domain name is available|sedo domain parking|domain parked|afternic|dan\.com|hugedomains/i.test(lower) ||
     (visible.length < 180 && /coming soon|under construction|parked|website coming soon/i.test(lower))
   ) {
-    return { flagged: true, reason: `Parked or placeholder domain (${domain})` };
+    return { flagged: true, kind: 'parked_or_social', reason: `Parked or placeholder domain (${domain})` };
   }
 
-  // Third-party registry/directory/member-listing URL & content pattern
+  const domainLabel = domain.split('.')[0].replace(/[^a-z0-9]/g, '');
+  const normComp = normalizeCompanyName(companyName);
+  const meaningfulTokens = normComp.tokens.filter(
+    (t) => t.length >= 2 && !GENERIC_COMPANY_TOKENS.has(t)
+  );
+  const domainMatchesCompanyBrand =
+    meaningfulTokens.length > 0 && meaningfulTokens.some((t) => t.length >= 3 && domainLabel.includes(t));
+
+  // Third-party registry/directory/member-listing URL pattern (when domain isn't owned by company brand)
   const urlLower = candidateUrl.toLowerCase();
-  const isMemberOrListingUrl =
-    /\/members?\b|\/our-network-and-services\/member\/|\/limited-partners\/firm\/|\/supplier\/|\/company\/[a-z0-9-]+-\d{6,}/i.test(urlLower) ||
+  const parsedPath = (() => {
+    try { return new URL(candidateUrl).pathname.toLowerCase(); } catch { return ''; }
+  })();
+  const hasDirectoryProfilePath =
+    /\/members?\b|\/our-network-and-services\/member\/|\/limited-partners\/firm\/|\/supplier\/|\/employers\/|\/legal-entities\/|\/deadlines\/company\/|\/knowledge\/company\//i.test(urlLower) ||
+    (!domainMatchesCompanyBrand && /\/(?:[a-z]{2}\/)?(?:company|companies|business|businesses|ltd|directory)\//i.test(parsedPath)) ||
     (/[?&](q|search)=/i.test(urlLower) && /\/search/i.test(urlLower));
 
-  if (isMemberOrListingUrl) {
-    return { flagged: true, reason: `Third-party directory, member listing, or search URL (${candidateUrl})` };
+  if (hasDirectoryProfilePath) {
+    return {
+      flagged: true,
+      kind: 'directory_or_registry',
+      reason: `Third-party directory, registry profile, or listing URL path (${parsedPath || candidateUrl})`
+    };
   }
 
-  const registrySignals = [
+  // Homepage inspection: check if root page (/) presents a directory/search/registry portal instead of the company
+  const homepage = pages.find((p) => {
+    try {
+      const pn = new URL(p.url).pathname;
+      return pn === '/' || pn === '';
+    } catch { return false; }
+  });
+  let homepageLower = '';
+  if (homepage) {
+    const $home = cheerio.load(homepage.html);
+    const hTitle = $home('title').text().replace(/\s+/g, ' ').trim();
+    const hMeta = ($home('meta[name="description"]').attr('content') || '').trim();
+    $home('script, style, noscript, svg').remove();
+    const hBody = $home('body').text().replace(/\s+/g, ' ').trim().slice(0, 2000);
+    homepageLower = `${hTitle} ${hMeta} ${hBody}`.toLowerCase();
+  }
+
+  const directoryKeywords = [
     'incorporation date',
     'company overview',
     'filing history',
@@ -454,11 +519,36 @@ function detectContentDisallowedSite(
     'claim this business',
     'buy credit report',
     'directors list',
-    'nature of business (sic)'
-  ].filter((phrase) => lower.includes(phrase)).length;
+    'nature of business (sic)',
+    'built on companies house data',
+    'unofficial directory',
+    'b2b directory',
+    'find a business',
+    'company search',
+    'company lookup',
+    'company profile',
+    'company intelligence',
+    'registry code',
+    'active private limited company',
+    'correct or remove a listing',
+    'įmonių paieška',
+    'view its address, ownership'
+  ];
 
-  if (registrySignals >= 2 && !identity.emails.some((e) => e.endsWith(`@${domain}`))) {
-    return { flagged: true, reason: `Third-party company registry/aggregator profile detected (${domain})` };
+  const matchedDirKeywords = directoryKeywords.filter((kw) => lower.includes(kw) || homepageLower.includes(kw));
+  const distinctRegSet = new Set(identity.registrationNumbers.map(normalizeRegNumber).filter(Boolean));
+  const expectedRegNorm = normalizeRegNumber(expectedRegNumber);
+  const unrelatedRegCount = Array.from(distinctRegSet).filter((r) => r !== expectedRegNorm).length;
+
+  // Multiple unrelated company registration numbers or >=2 registry/directory markers -> third-party registry mirror
+  if (unrelatedRegCount >= 2 || matchedDirKeywords.length >= 2 || (matchedDirKeywords.length >= 1 && !domainMatchesCompanyBrand && parsedPath.length > 1)) {
+    return {
+      flagged: true,
+      kind: 'directory_or_registry',
+      reason: unrelatedRegCount >= 2
+        ? `Multi-company registry/directory detected (${unrelatedRegCount} other registration numbers on ${domain})`
+        : `Third-party company directory/registry markers detected on ${domain} (${matchedDirKeywords.slice(0, 3).join(', ')})`
+    };
   }
 
   return { flagged: false };
@@ -491,6 +581,7 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
   const domainCheck = isDisallowedDomain(candidate.website_url);
   if (domainCheck.disallowed) {
     const identity = extractPublicCompanyIdentityFromPages(pages, domain, company.country_code);
+    const reason = domainCheck.reason || 'Disallowed directory/registry domain';
     return {
       candidateId: candidate.id,
       companyId: company.id,
@@ -499,19 +590,23 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
       normalizedDomain: domain,
       score: 10,
       recommendedDecision: 'reject_recommended',
+      domainClassification: 'directory_or_registry',
+      domainClassificationReason: reason,
+      independentDomainOwnership: false,
+      subScores: { domainOwnership: 0, identityMatch: 0, usabilityAndContacts: 10 },
       autoAppliedAction: 'none',
       hasStrongIdentityEvidence: false,
       isThirdPartyOrParked: true,
-      contradictions: [domainCheck.reason || 'Disallowed directory/registry domain'],
+      contradictions: [reason],
       missingNeutral: [],
-      reasons: [domainCheck.reason || 'Disallowed directory/registry domain'],
+      reasons: [reason],
       breakdown: [
         {
-          criterion: 'official_domain_policy',
-          points: 10,
-          maxPoints: 100,
+          criterion: 'official_domain_ownership',
+          points: 0,
+          maxPoints: 35,
           status: 'rejected_rule',
-          detail: domainCheck.reason || 'Excluded third-party domain'
+          detail: reason
         }
       ],
       extractedIdentity: identity,
@@ -520,29 +615,42 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
   }
 
   const identity = extractPublicCompanyIdentityFromPages(pages, domain, company.country_code);
-  const contentSiteCheck = detectContentDisallowedSite(candidate.website_url, domain, pages, identity);
+  const contentSiteCheck = detectContentDisallowedSite(
+    candidate.website_url,
+    domain,
+    company.name,
+    company.registration_number,
+    pages,
+    identity
+  );
   if (contentSiteCheck.flagged) {
+    const reason = contentSiteCheck.reason!;
+    const kind = contentSiteCheck.kind || 'directory_or_registry';
     return {
       candidateId: candidate.id,
       companyId: company.id,
       companyName: company.name,
       websiteUrl: candidate.website_url,
       normalizedDomain: domain,
-      score: 20,
+      score: 15,
       recommendedDecision: 'reject_recommended',
+      domainClassification: kind,
+      domainClassificationReason: reason,
+      independentDomainOwnership: false,
+      subScores: { domainOwnership: 0, identityMatch: 0, usabilityAndContacts: 15 },
       autoAppliedAction: 'none',
       hasStrongIdentityEvidence: false,
       isThirdPartyOrParked: true,
-      contradictions: [contentSiteCheck.reason!],
+      contradictions: [reason],
       missingNeutral: [],
-      reasons: [contentSiteCheck.reason!],
+      reasons: [reason],
       breakdown: [
         {
-          criterion: 'third_party_or_parked_detection',
-          points: 20,
-          maxPoints: 100,
+          criterion: 'official_domain_ownership',
+          points: 0,
+          maxPoints: 35,
           status: 'rejected_rule',
-          detail: contentSiteCheck.reason!
+          detail: reason
         }
       ],
       extractedIdentity: identity,
@@ -567,37 +675,176 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
     .toLowerCase();
   const domainLabel = domain.split('.')[0].replace(/[^a-z0-9]/g, '');
 
-  let rawScore = 0;
+  const expectedReg = normalizeRegNumber(company.registration_number);
+  const normCompName = normalizeCompanyName(company.name);
+  const meaningfulTokens = normCompName.tokens.filter(
+    (t) => t.length >= 2 && !GENERIC_COMPANY_TOKENS.has(t) && t !== expectedReg.toLowerCase()
+  );
+  const allTokens = normCompName.tokens.filter((t) => t.length >= 2 && t !== expectedReg.toLowerCase());
+
+  // ── 1. Official Website / Domain Ownership Evidence (0-35 pts) ──────────────
+  const homepage = pages.find((p) => {
+    try {
+      const pn = new URL(p.url).pathname;
+      return pn === '/' || pn === '';
+    } catch { return false; }
+  }) || pages[0];
+  let homepageBrandText = '';
+  if (homepage) {
+    const $h = cheerio.load(homepage.html);
+    const hTitle = $h('title').text().replace(/\s+/g, ' ').trim();
+    const hOg = ($h('meta[property="og:site_name"]').attr('content') || '').trim();
+    const hFooter = $h('footer').text().replace(/\s+/g, ' ').trim();
+    const h1 = $h('h1').first().text().replace(/\s+/g, ' ').trim();
+    homepageBrandText = `${hTitle} ${hOg} ${h1} ${hFooter}`.toLowerCase();
+  }
+
+  const meaningfulMatchedInDomain = meaningfulTokens.filter((t) => domainLabel.includes(t));
+  const meaningfulMatchedOnHome = meaningfulTokens.filter((t) => homepageBrandText.includes(t));
+  const domainStrongBrandMatch =
+    meaningfulTokens.length > 0 &&
+    meaningfulMatchedInDomain.length >= Math.min(2, meaningfulTokens.length) &&
+    meaningfulTokens.some((t) => t.length >= 4);
+  const domainPartialBrandMatch =
+    !domainStrongBrandMatch &&
+    meaningfulTokens.length > 0 &&
+    meaningfulMatchedInDomain.length > 0 &&
+    !(meaningfulTokens.length === 1 && meaningfulTokens[0].length <= 3);
+
+  const tradingMatchesCompany = identity.tradingNameClaims.some((claim) => {
+    const nClaim = normalizeCompanyName(claim).normalized;
+    return meaningfulTokens.length > 0 && meaningfulTokens.every((t) => nClaim.includes(t));
+  });
+
+  const homepageRepresentsCompany =
+    (normCompName.normalized.length >= 5 && homepageBrandText.includes(normCompName.normalized)) ||
+    (meaningfulTokens.length > 0 &&
+      meaningfulMatchedOnHome.length === meaningfulTokens.length &&
+      meaningfulTokens.some((t) => t.length >= 4)) ||
+    tradingMatchesCompany;
+
+  const isRootOrCorporateCandidate = (() => {
+    try {
+      const p = new URL(candidate.website_url).pathname.toLowerCase();
+      return p === '/' || p === '' || /^\/(?:about|about-us|contact|contact-us|home|index)/.test(p);
+    } catch { return false; }
+  })();
+
+  let domainOwnershipScore = 0;
+  let independentDomainOwnership = false;
+  let domainClassification: DomainClassification = 'unverified_domain';
+  let domainClassificationReason = 'Domain ownership not yet independently established for target company';
+
+  if (domainStrongBrandMatch && homepageRepresentsCompany) {
+    domainOwnershipScore = 35;
+    independentDomainOwnership = true;
+    domainClassification = 'official_website';
+    domainClassificationReason = `First-party corporate domain (${domain}) matches company brand tokens and homepage identity`;
+    reasons.push('official_domain_ownership_verified');
+  } else if (tradingMatchesCompany && homepageRepresentsCompany && isRootOrCorporateCandidate) {
+    domainOwnershipScore = 30;
+    independentDomainOwnership = true;
+    domainClassification = 'official_website';
+    domainClassificationReason = `Corporate website (${domain}) documents explicit trading-name or subsidiary relationship with ${company.name}`;
+    reasons.push('trading_name_domain_ownership_verified');
+  } else if (homepageRepresentsCompany && isRootOrCorporateCandidate && (domainPartialBrandMatch || (meaningfulMatchedOnHome.length === meaningfulTokens.length && meaningfulTokens.some((t) => t.length >= 5)))) {
+    domainOwnershipScore = 25;
+    independentDomainOwnership = true;
+    domainClassification = 'official_website';
+    domainClassificationReason = `First-party homepage (${domain}) presents ${company.name} directly as the site operator`;
+    reasons.push('first_party_homepage_ownership_supported');
+  } else if (domainStrongBrandMatch || domainPartialBrandMatch) {
+    domainOwnershipScore = domainStrongBrandMatch ? 18 : 10;
+    domainClassification = 'unverified_domain';
+    domainClassificationReason = `Domain (${domain}) partially shares name tokens, but homepage operator ownership is unconfirmed`;
+    reasons.push('partial_domain_brand_overlap_only');
+  } else {
+    domainOwnershipScore = 0;
+    domainClassification = 'unverified_domain';
+    domainClassificationReason = `Domain (${domain}) shows no independent brand or homepage ownership link to ${company.name}`;
+    missingNeutral.push('independent_domain_ownership_not_confirmed');
+  }
+
+  breakdown.push({
+    criterion: 'official_domain_ownership',
+    points: domainOwnershipScore,
+    maxPoints: 35,
+    status: independentDomainOwnership ? 'matched' : 'neutral_missing',
+    detail: domainClassificationReason
+  });
+
+  // ── 2. Company Identity Match (0-45 pts: Name 0-20, Location 0-15, Reg # 0-10) ──
+  let identityMatchScore = 0;
   let strongRegMatch = false;
   let strongNameMatch = false;
   let strongLocationMatch = false;
-  let tradingOrSubsidiaryEvidence = false;
 
-  // 1. Registration Number Matching (0-30 pts; different reg # is a contradiction)
-  const expectedReg = normalizeRegNumber(company.registration_number);
+  // 2a. Legal / Trading Name Match (0-20 pts)
+  const exactLegalOnPage = identity.legalNames.some((ln) => {
+    const n = normalizeCompanyName(ln).normalized;
+    return n && normCompName.normalized && n === normCompName.normalized;
+  }) || (normCompName.normalized.length >= 5 && fullCorpus.includes(normCompName.normalized));
+  const meaningfulMatchedInCorpus = meaningfulTokens.filter((t) => fullCorpus.includes(t));
+
+  let namePoints = 0;
+  if (exactLegalOnPage && normCompName.normalized.length >= 4 && meaningfulTokens.length > 0) {
+    namePoints = 20;
+    strongNameMatch = true;
+    reasons.push('exact_legal_name_on_site');
+  } else if (tradingMatchesCompany) {
+    namePoints = 18;
+    strongNameMatch = true;
+    reasons.push('trading_name_or_subsidiary_link_verified');
+  } else if (
+    meaningfulTokens.length >= 1 &&
+    meaningfulMatchedInCorpus.length === meaningfulTokens.length &&
+    meaningfulTokens.some((t) => t.length >= 4)
+  ) {
+    namePoints = 16;
+    strongNameMatch = meaningfulTokens.length >= 2 || meaningfulTokens[0].length >= 6;
+    reasons.push('distinguishing_brand_tokens_on_site');
+  } else if (allTokens.length > 0 && (meaningfulMatchedInCorpus.length > 0 || meaningfulMatchedInDomain.length > 0)) {
+    const isShortAcronymOnly = meaningfulTokens.length === 1 && meaningfulTokens[0].length <= 3;
+    namePoints = isShortAcronymOnly ? 4 : 10;
+    reasons.push(isShortAcronymOnly ? 'short_acronym_partial_overlap_only' : 'partial_name_token_overlap');
+  } else {
+    missingNeutral.push('company_name_not_matched_on_site');
+  }
+  identityMatchScore += namePoints;
+  breakdown.push({
+    criterion: 'company_name_identity',
+    points: namePoints,
+    maxPoints: 20,
+    status: namePoints > 0 ? 'matched' : 'neutral_missing',
+    detail: namePoints > 0
+      ? `Matched company/trading identity (${reasons[reasons.length - 1]})`
+      : 'No distinct legal/trading name match found on fetched pages'
+  });
+
+  // 2b. Registration Number Match (0-10 pts; neutral if missing; mismatch is a contradiction)
   const foundRegNormalized = identity.registrationNumbers.map(normalizeRegNumber).filter(Boolean);
   const regAppearsVerbatim = Boolean(expectedReg && fullCorpus.replace(/[^a-z0-9]/gi, '').toUpperCase().includes(expectedReg));
 
   if (expectedReg && (foundRegNormalized.includes(expectedReg) || regAppearsVerbatim)) {
-    rawScore += 30;
+    identityMatchScore += 10;
     strongRegMatch = true;
     reasons.push(`registration_number_verified:${expectedReg}`);
     breakdown.push({
       criterion: 'registration_number',
-      points: 30,
-      maxPoints: 30,
+      points: 10,
+      maxPoints: 10,
       status: 'matched',
       detail: `Companies House registration number ${expectedReg} found on website`
     });
   } else if (expectedReg && foundRegNormalized.length > 0) {
-    rawScore -= 35;
+    identityMatchScore -= 35;
     const foundList = foundRegNormalized.join(', ');
     contradictions.push(`Website displays different company registration number (${foundList}) instead of ${expectedReg}`);
     reasons.push(`contradictory_registration_number:${foundList}`);
     breakdown.push({
       criterion: 'registration_number',
       points: -35,
-      maxPoints: 30,
+      maxPoints: 10,
       status: 'contradiction',
       detail: `Extracted registration number(s) [${foundList}] differ from Companies House number ${expectedReg}`
     });
@@ -606,104 +853,13 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
     breakdown.push({
       criterion: 'registration_number',
       points: 0,
-      maxPoints: 30,
+      maxPoints: 10,
       status: 'neutral_missing',
-      detail: 'Registration number not displayed on fetched pages (treated as unknown, not mismatch)'
+      detail: 'Registration number not displayed on website (treated as unknown, not mismatch)'
     });
   }
 
-  // 2. Legal & Trading Name Alignment (0-40 pts)
-  const normCompName = normalizeCompanyName(company.name);
-  const meaningfulTokens = normCompName.tokens.filter(
-    (t) => t.length >= 2 && !GENERIC_COMPANY_TOKENS.has(t) && t !== expectedReg.toLowerCase()
-  );
-  const allTokens = normCompName.tokens.filter((t) => t.length >= 2 && t !== expectedReg.toLowerCase());
-
-  const exactLegalOnPage = identity.legalNames.some((ln) => {
-    const n = normalizeCompanyName(ln).normalized;
-    return n && normCompName.normalized && n === normCompName.normalized;
-  }) || (normCompName.normalized.length >= 5 && fullCorpus.includes(normCompName.normalized));
-
-  const tradingMatchesCompany = identity.tradingNameClaims.some((claim) => {
-    const nClaim = normalizeCompanyName(claim).normalized;
-    return (
-      meaningfulTokens.length > 0 &&
-      meaningfulTokens.every((t) => nClaim.includes(t))
-    );
-  });
-
-  const meaningfulMatchedInCorpus = meaningfulTokens.filter((t) => fullCorpus.includes(t));
-  const meaningfulMatchedInDomain = meaningfulTokens.filter((t) => domainLabel.includes(t));
-
-  if (exactLegalOnPage && normCompName.normalized.length >= 4 && meaningfulTokens.length > 0) {
-    const pts = meaningfulMatchedInDomain.length > 0 ? 40 : 36;
-    rawScore += pts;
-    strongNameMatch = true;
-    reasons.push('exact_legal_name_on_site');
-    breakdown.push({
-      criterion: 'legal_and_trading_name',
-      points: pts,
-      maxPoints: 40,
-      status: 'matched',
-      detail: `Exact company name "${normCompName.normalized}" verified in page legal/content text`
-    });
-  } else if (tradingMatchesCompany && (meaningfulMatchedInDomain.length > 0 || strongRegMatch)) {
-    rawScore += 34;
-    tradingOrSubsidiaryEvidence = true;
-    reasons.push('trading_name_or_subsidiary_link_verified');
-    breakdown.push({
-      criterion: 'legal_and_trading_name',
-      points: 34,
-      maxPoints: 40,
-      status: 'matched',
-      detail: 'Website documents trading-name or subsidiary relationship matching company name'
-    });
-  } else if (
-    meaningfulTokens.length >= 1 &&
-    meaningfulMatchedInCorpus.length === meaningfulTokens.length &&
-    meaningfulMatchedInDomain.length >= Math.min(2, meaningfulTokens.length) &&
-    meaningfulTokens.some((t) => t.length >= 4)
-  ) {
-    rawScore += 35;
-    strongNameMatch = meaningfulTokens.length >= 2 || meaningfulTokens[0].length >= 6;
-    reasons.push('distinguishing_brand_tokens_matched_domain_and_site');
-    breakdown.push({
-      criterion: 'legal_and_trading_name',
-      points: 35,
-      maxPoints: 40,
-      status: 'matched',
-      detail: `Brand tokens [${meaningfulTokens.join(', ')}] matched across both domain and website content`
-    });
-  } else if (
-    allTokens.length > 0 &&
-    (meaningfulMatchedInCorpus.length > 0 || meaningfulMatchedInDomain.length > 0)
-  ) {
-    // Acronym-only or partial overlap (e.g. "ABT" matching abtproducts.com) gets small score only
-    const isShortAcronymOnly = meaningfulTokens.length === 1 && meaningfulTokens[0].length <= 3;
-    const pts = isShortAcronymOnly ? 8 : 18;
-    rawScore += pts;
-    reasons.push(isShortAcronymOnly ? 'short_acronym_partial_overlap_only' : 'partial_name_token_overlap');
-    breakdown.push({
-      criterion: 'legal_and_trading_name',
-      points: pts,
-      maxPoints: 40,
-      status: 'matched',
-      detail: isShortAcronymOnly
-        ? `Short acronym match only (${meaningfulTokens[0]}); insufficient alone for official identity`
-        : `Partial name overlap on domain/content ([${meaningfulMatchedInCorpus.join(', ')}])`
-    });
-  } else {
-    missingNeutral.push('company_name_not_matched_on_site');
-    breakdown.push({
-      criterion: 'legal_and_trading_name',
-      points: 0,
-      maxPoints: 40,
-      status: 'neutral_missing',
-      detail: 'No distinct legal/trading name match found on fetched pages'
-    });
-  }
-
-  // 3. Location / Postcode / Jurisdiction Consistency (0-15 pts)
+  // 2c. Address / Postcode / Jurisdiction Consistency (0-15 pts)
   const expectedZip = normalizePostcode(company.zip);
   const expectedCity = (company.city || '').trim().toLowerCase().replace(/[^a-z\s]/g, '').trim();
   const postcodeMatched = Boolean(expectedZip && identity.postcodes.includes(expectedZip));
@@ -724,7 +880,7 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
     locPoints = 10;
     reasons.push(`city_matched:${expectedCity}`);
   } else if (expectedCountry === 'GB' && identity.countrySignals.includes('GB')) {
-    locPoints = 6;
+    locPoints = 5;
     reasons.push('uk_jurisdiction_consistent');
   }
 
@@ -745,7 +901,7 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
       points: locPoints,
       maxPoints: 15,
       status: 'matched',
-      detail: [postcodeMatched ? `Postcode ${expectedZip}` : null, cityMatched ? `City ${expectedCity}` : null, locPoints === 6 ? 'UK jurisdiction' : null]
+      detail: [postcodeMatched ? `Postcode ${expectedZip}` : null, cityMatched ? `City ${expectedCity}` : null, locPoints === 5 ? 'UK jurisdiction' : null]
         .filter(Boolean)
         .join(' & ') + ' matched on website'
     });
@@ -756,73 +912,85 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
       points: 0,
       maxPoints: 15,
       status: 'neutral_missing',
-      detail: 'Registered office address/postcode not confirmed on site (common for agent-registered UK entities; treated as neutral)'
+      detail: 'Registered office address/postcode not confirmed on site (treated as neutral)'
     });
   }
-  rawScore += locPoints;
+  identityMatchScore += locPoints;
 
-  // 4. Contact & Domain Quality + Business Activity Consistency (0-15 pts)
-  let contactPts = 0;
+  // ── 3. Website Usability & Contact Evidence (0-20 pts) ──────────────────────
+  let usabilityContactScore = 0;
   const onDomainEmail = identity.emails.find((e) => e.endsWith(`@${domain}`) || e.endsWith(`.${domain}`));
   if (onDomainEmail) {
-    contactPts += 7;
+    usabilityContactScore += 8;
     reasons.push(`on_domain_email:${onDomainEmail}`);
   }
   const hasUkPhone = expectedCountry === 'GB'
     ? identity.phones.some((p) => p.startsWith('+44'))
     : identity.phones.length > 0;
   if (hasUkPhone) {
-    contactPts += 4;
+    usabilityContactScore += 6;
     reasons.push('country_consistent_phone_present');
   }
 
-  // SIC / sector check when SIC codes exist
   const sicCodes = (company.sic_codes || '').split(',').map((s) => s.trim()).filter(Boolean);
-  let sectorPts = 0;
   if (sicCodes.length > 0) {
     const hints = SIC_KEYWORD_HINTS.filter((h) => sicCodes.some((sc) => sc.startsWith(h.prefix))).flatMap((h) => h.keywords);
     if (hints.length > 0 && hints.some((kw) => fullCorpus.includes(kw))) {
-      sectorPts = 4;
+      usabilityContactScore += 6;
       reasons.push('sic_activity_keywords_matched');
+    } else if (identity.businessDescriptions.length > 0 && identity.countrySignals.includes('GB')) {
+      usabilityContactScore += 4;
+      reasons.push('uk_business_description_present');
     }
   } else if (identity.businessDescriptions.length > 0 && identity.countrySignals.includes('GB')) {
-    sectorPts = 4;
+    usabilityContactScore += 6;
     reasons.push('uk_business_description_present');
   }
 
-  rawScore += contactPts + sectorPts;
-  if (contactPts + sectorPts > 0) {
+  if (usabilityContactScore > 0) {
     breakdown.push({
-      criterion: 'contact_and_activity_signals',
-      points: contactPts + sectorPts,
-      maxPoints: 15,
+      criterion: 'usability_and_contact_signals',
+      points: usabilityContactScore,
+      maxPoints: 20,
       status: 'matched',
-      detail: `Extracted ${identity.emails.length} email(s), ${identity.phones.length} phone(s), UK/activity score +${contactPts + sectorPts}`
+      detail: `Extracted ${identity.emails.length} email(s), ${identity.phones.length} phone(s), usability/activity score +${usabilityContactScore}`
     });
   } else {
     missingNeutral.push('no_matching_country_contacts_extracted');
     breakdown.push({
-      criterion: 'contact_and_activity_signals',
+      criterion: 'usability_and_contact_signals',
       points: 0,
-      maxPoints: 15,
+      maxPoints: 20,
       status: 'neutral_missing',
-      detail: 'No country-consistent contact details or SIC keywords found (neutral)'
+      detail: 'No country-consistent contact details or business description found (neutral)'
     });
   }
 
-  // Clamp base score to 0..100
+  // Clamp total score to 0..100
+  const rawScore = domainOwnershipScore + identityMatchScore + usabilityContactScore;
   let finalScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
-  // Strong identity evidence gate (Tavily confidence alone can NEVER auto-approve)
+  // Require BOTH identity corroboration AND independent domain ownership for auto-approval.
+  // A matching registration number or postcode on an unowned domain cannot auto-approve.
   const hasStrongIdentityEvidence = Boolean(
     strongRegMatch ||
-    ((strongNameMatch || tradingOrSubsidiaryEvidence) && (strongLocationMatch || (Boolean(onDomainEmail) && hasUkPhone)))
+    ((strongNameMatch || tradingMatchesCompany) &&
+      (strongLocationMatch || cityMatched || (Boolean(onDomainEmail) && hasUkPhone)))
   );
 
-  // Enforce guardrails on contradictions and missing strong evidence
+  const eligibleForAutoApprove = Boolean(
+    independentDomainOwnership &&
+    hasStrongIdentityEvidence &&
+    contradictions.length === 0
+  );
+
   if (contradictions.length > 0) {
     finalScore = Math.min(finalScore, 55);
-  } else if (finalScore >= 85 && !hasStrongIdentityEvidence) {
+  } else if (!independentDomainOwnership && finalScore >= 60) {
+    // Without independent domain ownership evidence, cap strictly below auto-approve (<= 74 manual review or < 60)
+    finalScore = Math.min(finalScore, 74);
+    reasons.push('capped_due_to_unverified_domain_ownership');
+  } else if (finalScore >= 85 && !eligibleForAutoApprove) {
     finalScore = 82;
     reasons.push('capped_below_auto_approve_due_to_insufficient_strong_identity_evidence');
   }
@@ -830,7 +998,7 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
   let recommendedDecision: VerificationDecision;
   if (contradictions.length > 0 || finalScore < 60) {
     recommendedDecision = 'reject_recommended';
-  } else if (finalScore >= 85 && hasStrongIdentityEvidence) {
+  } else if (finalScore >= 85 && eligibleForAutoApprove) {
     recommendedDecision = 'auto_approve_recommended';
   } else {
     recommendedDecision = 'manual_review';
@@ -844,6 +1012,14 @@ export function evaluateWebsiteCandidateAgainstCompany(params: {
     normalizedDomain: domain,
     score: finalScore,
     recommendedDecision,
+    domainClassification,
+    domainClassificationReason,
+    independentDomainOwnership,
+    subScores: {
+      domainOwnership: domainOwnershipScore,
+      identityMatch: Math.max(0, identityMatchScore),
+      usabilityAndContacts: usabilityContactScore
+    },
     autoAppliedAction: 'none',
     hasStrongIdentityEvidence,
     isThirdPartyOrParked: false,
@@ -1167,6 +1343,10 @@ export async function verifyWebsiteCandidates(
             normalizedDomain: domain,
             score: null,
             recommendedDecision: 'verification_failed',
+            domainClassification: 'unverified_domain',
+            domainClassificationReason: fetched.error || 'Failed to fetch candidate website',
+            independentDomainOwnership: false,
+            subScores: { domainOwnership: 0, identityMatch: 0, usabilityAndContacts: 0 },
             autoAppliedAction: 'none',
             hasStrongIdentityEvidence: false,
             isThirdPartyOrParked: false,
@@ -1203,6 +1383,10 @@ export async function verifyWebsiteCandidates(
           JSON.stringify({
             score: outcome.score,
             recommendedDecision: outcome.recommendedDecision,
+            domainClassification: outcome.domainClassification,
+            domainClassificationReason: outcome.domainClassificationReason,
+            independentDomainOwnership: outcome.independentDomainOwnership,
+            subScores: outcome.subScores,
             hasStrongIdentityEvidence: outcome.hasStrongIdentityEvidence,
             isThirdPartyOrParked: outcome.isThirdPartyOrParked,
             contradictions: outcome.contradictions,
@@ -1316,6 +1500,8 @@ export async function bulkApproveVerifiedCandidates(
       const exp = JSON.parse(cand.verification_explanation_json || '{}');
       validExplanation =
         Boolean(exp.hasStrongIdentityEvidence) &&
+        Boolean(exp.independentDomainOwnership) &&
+        exp.domainClassification !== 'directory_or_registry' &&
         !exp.isThirdPartyOrParked &&
         (!Array.isArray(exp.contradictions) || exp.contradictions.length === 0);
     } catch {

@@ -1101,6 +1101,26 @@ export const MIGRATIONS: Migration[] = [
           ON website_discovery_logs(status);
       `);
     }
+  },
+  {
+    version: 11,
+    name: '011_website_candidate_verification',
+    up: async (db: Database) => {
+      await ensureColumn(db, 'website_candidates', 'verification_score', 'INTEGER');
+      await ensureColumn(db, 'website_candidates', 'recommended_decision', 'TEXT');
+      await ensureColumn(db, 'website_candidates', 'verification_explanation_json', 'TEXT');
+      await ensureColumn(db, 'website_candidates', 'extracted_identity_json', 'TEXT');
+      await ensureColumn(db, 'website_candidates', 'verified_at', 'DATETIME');
+      await ensureColumn(db, 'website_candidates', 'auto_approved', 'INTEGER NOT NULL DEFAULT 0');
+      await ensureColumn(db, 'website_candidates', 'verification_error', 'TEXT');
+
+      await ensureColumn(db, 'automation_settings', 'auto_verify_candidates', 'INTEGER NOT NULL DEFAULT 0');
+
+      await db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_website_candidates_decision
+          ON website_candidates(recommended_decision, verification_status);
+      `);
+    }
   }
 ];
 

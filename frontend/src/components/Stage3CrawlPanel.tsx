@@ -16,6 +16,12 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
 
   const [websiteCandidates, setWebsiteCandidates] = useState<any[]>([]);
   const [candFilter, setCandFilter] = useState('needs_review');
+  const [candDecisionFilter, setCandDecisionFilter] = useState('');
+  const [verifySummary, setVerifySummary] = useState<any>(null);
+  const [verifyBatchSize, setVerifyBatchSize] = useState(10);
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ kind: 'success' | 'notice' | 'error'; text: string } | null>(null);
+  const [expandedCandidateId, setExpandedCandidateId] = useState<number | null>(null);
 
   const [crawlJobs, setCrawlJobs] = useState<any[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
@@ -41,9 +47,10 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [qRes, wcRes, jobsRes, cpRes, tvRes] = await Promise.all([
+      const [qRes, wcRes, vsRes, jobsRes, cpRes, tvRes] = await Promise.all([
         axios.get(`/api/qualification/results?status=${encodeURIComponent(qualFilter)}&missingOnly=${missingOnly}&page=${qualPage}&pageSize=15`),
-        axios.get(`/api/discovery/candidates?status=${encodeURIComponent(candFilter)}&page=1&pageSize=20`),
+        axios.get(`/api/discovery/candidates?status=${encodeURIComponent(candFilter)}&recommendedDecision=${encodeURIComponent(candDecisionFilter)}&page=1&pageSize=30`),
+        axios.get('/api/discovery/candidates/verification-summary'),
         axios.get('/api/crawl/jobs?page=1&pageSize=10'),
         axios.get(`/api/contacts/candidates?reviewStatus=${encodeURIComponent(contactFilter)}&page=1&pageSize=25`),
         axios.get(`/api/discovery/tavily/status?filter=${encodeURIComponent(tavilyFilter)}&page=${tavilyPage}&pageSize=10`)
@@ -52,6 +59,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
       setQualRows(qRes.data.items || []);
       setQualTotalPages(qRes.data.totalPages || 1);
       setWebsiteCandidates(wcRes.data.items || []);
+      setVerifySummary(vsRes.data || null);
       setCrawlJobs(jobsRes.data.items || []);
       setContactCandidates(cpRes.data.items || []);
       setTavilyStatus(tvRes.data.summary || null);
@@ -61,7 +69,7 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
     } catch {
       setErrorMsg('Failed to load Stage 3 pipeline data.');
     }
-  }, [qualFilter, missingOnly, qualPage, candFilter, contactFilter, tavilyFilter, tavilyPage]);
+  }, [qualFilter, missingOnly, qualPage, candFilter, candDecisionFilter, contactFilter, tavilyFilter, tavilyPage]);
 
   useEffect(() => {
     loadAll();
@@ -195,9 +203,96 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
   };
 
   const handleResolveWebsite = async (id: number, action: 'approve' | 'reject') => {
-    await axios.post(`/api/discovery/candidates/${id}/resolve`, { action });
-    loadAll();
-    onDataChanged?.();
+    setVerifyFeedback(null);
+    try {
+      await axios.post(`/api/discovery/candidates/${id}/resolve`, { action });
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setVerifyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || `Failed to ${action} website candidate.`
+      });
+    }
+  };
+
+  const handleToggleAutoVerify = async (enabled: boolean) => {
+    setVerifyFeedback(null);
+    try {
+      const res = await axios.patch('/api/discovery/verification/settings', { autoVerifyEnabled: enabled });
+      setVerifySummary(res.data.summary || null);
+      setVerifyFeedback({
+        kind: 'notice',
+        text: enabled
+          ? 'Automatic Verification enabled: eligible 85-100 candidates with strong identity evidence may be auto-applied when Auto-Apply runs.'
+          : 'Automatic Verification disabled (recommendation-only mode active).'
+      });
+    } catch (err: any) {
+      setVerifyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || 'Failed to update Automatic Verification setting.'
+      });
+    }
+  };
+
+  const handleVerifyCandidates = async (candidateIds?: number[]) => {
+    setVerifyBusy(true);
+    setVerifyFeedback(null);
+    try {
+      const autoEnabled = Boolean(verifySummary?.autoVerifyEnabled);
+      const res = await axios.post('/api/discovery/candidates/verify', {
+        candidateIds,
+        limit: verifyBatchSize,
+        applyAutoDecisions: autoEnabled
+      });
+      const d = res.data;
+      if (d.summary) setVerifySummary(d.summary);
+      setVerifyFeedback({
+        kind: d.verificationFailed > 0 && d.processed === d.verificationFailed ? 'error' : 'success',
+        text: `Verified ${d.processed} candidates (${d.autoApproveRecommended} recommended auto-approve, ${d.manualReview} manual review, ${d.rejectRecommended} recommended reject, ${d.verificationFailed} failed${d.autoApprovedApplied ? `, ${d.autoApprovedApplied} auto-approved` : ''}${d.stoppedEarly ? ', stopped early' : ''}).`
+      });
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setVerifyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || 'Candidate verification failed.'
+      });
+    } finally {
+      setVerifyBusy(false);
+    }
+  };
+
+  const handleStopVerification = async () => {
+    try {
+      await axios.post('/api/discovery/candidates/verify/stop');
+      setVerifyFeedback({ kind: 'notice', text: 'Stop requested; finishing active request safely...' });
+    } catch {
+      // Ignore stop error if idle
+    }
+  };
+
+  const handleBulkApproveQualified = async () => {
+    setVerifyBusy(true);
+    setVerifyFeedback(null);
+    try {
+      const res = await axios.post('/api/discovery/candidates/bulk-approve', {});
+      const d = res.data;
+      if (d.summary) setVerifySummary(d.summary);
+      setVerifyFeedback({
+        kind: d.approved > 0 ? 'success' : 'notice',
+        text: `Bulk approve completed: ${d.approved} approved, ${d.skippedExistingWebsite} skipped (existing confirmed website), ${d.skippedNotQualified} skipped (not qualified).`
+      });
+      await loadAll();
+      onDataChanged?.();
+    } catch (err: any) {
+      setVerifyFeedback({
+        kind: 'error',
+        text: err?.response?.data?.error || 'Bulk approval failed.'
+      });
+    } finally {
+      setVerifyBusy(false);
+    }
   };
 
   const handleResolveContact = async (id: number, action: 'accept' | 'reject') => {
@@ -519,53 +614,242 @@ function Stage3CrawlPanel({ onDataChanged }: Stage3CrawlPanelProps) {
 
       <div className="stage2-panel">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-          <h2>Website Candidates (Manual Review)</h2>
-          <select className="filter-select" value={candFilter} onChange={(e) => setCandFilter(e.target.value)}>
-            <option value="needs_review">Needs Review</option>
-            <option value="confirmed">Confirmed</option>
-            <option value="rejected">Rejected</option>
-            <option value="">All</option>
-          </select>
+          <div>
+            <h2>Website Candidates &amp; Automated Verification</h2>
+            <p className="panel-subtitle">
+              Evaluates candidate domains with controlled crawling against Companies House legal name, registration number, address, and contacts. Missing fields stay neutral.
+            </p>
+          </div>
+          <label className="filter-checkbox" style={{ fontWeight: 600 }}>
+            <input
+              type="checkbox"
+              checked={Boolean(verifySummary?.autoVerifyEnabled)}
+              onChange={(e) => handleToggleAutoVerify(e.target.checked)}
+            />
+            Automatic Verification ({verifySummary?.autoVerifyEnabled ? 'Enabled' : 'Disabled — Recommendation Only'})
+          </label>
         </div>
+
+        {verifySummary && (
+          <div className="source-cards-grid" style={{ marginTop: '0.75rem' }}>
+            <div className="source-card">
+              <div className="source-meta-line">Auto-Approved</div>
+              <strong>{verifySummary.autoApprovedCount ?? 0}</strong>
+              <div className="source-meta-line">Ready to Approve: {verifySummary.autoApproveRecommendedCount ?? 0}</div>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Recommended Rejections</div>
+              <strong>{verifySummary.recommendedRejectionsCount ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Manual Review</div>
+              <strong>{verifySummary.manualReviewCount ?? 0}</strong>
+            </div>
+            <div className="source-card">
+              <div className="source-meta-line">Verification Failures</div>
+              <strong>{verifySummary.verificationFailedCount ?? 0}</strong>
+            </div>
+          </div>
+        )}
+
+        {verifyFeedback && (
+          <div
+            className={
+              verifyFeedback.kind === 'error'
+                ? 'stage2-error'
+                : verifyFeedback.kind === 'success'
+                  ? 'stage2-success'
+                  : 'stage2-notice'
+            }
+            style={{ marginTop: '0.75rem' }}
+          >
+            {verifyFeedback.text}
+          </div>
+        )}
+
+        <div className="stage2-form-grid" style={{ marginTop: '0.75rem' }}>
+          <div className="stage2-field">
+            <label>Verification Batch Size (1–50)</label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              value={verifyBatchSize}
+              onChange={(e) => setVerifyBatchSize(Math.min(50, Math.max(1, Number(e.target.value) || 10)))}
+            />
+          </div>
+          <div className="stage2-field">
+            <label>Review Status</label>
+            <select className="filter-select" value={candFilter} onChange={(e) => setCandFilter(e.target.value)}>
+              <option value="needs_review">Needs Review</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="rejected">Rejected</option>
+              <option value="">All</option>
+            </select>
+          </div>
+          <div className="stage2-field">
+            <label>Verification Recommendation</label>
+            <select className="filter-select" value={candDecisionFilter} onChange={(e) => setCandDecisionFilter(e.target.value)}>
+              <option value="">All Recommendations</option>
+              <option value="auto_approve_recommended">Auto-Approve Recommended (85–100)</option>
+              <option value="manual_review">Manual Review (60–84)</option>
+              <option value="reject_recommended">Recommended Reject (&lt;60)</option>
+              <option value="verification_failed">Verification Failed</option>
+            </select>
+          </div>
+          <div className="stage2-field" style={{ display: 'flex', alignItems: 'flex-end', gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => handleVerifyCandidates()}
+              disabled={verifyBusy}
+            >
+              {verifyBusy ? 'Verifying...' : 'Verify Candidates'}
+            </button>
+            {verifyBusy && (
+              <button type="button" className="btn btn-secondary" onClick={handleStopVerification}>
+                Stop
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleBulkApproveQualified}
+              disabled={verifyBusy || !(verifySummary?.autoApproveRecommendedCount > 0)}
+              title="Approves only candidates passing all automatic approval checks (score 85–100 + strong identity evidence + zero contradictions)"
+            >
+              Bulk Approve Qualified ({verifySummary?.autoApproveRecommendedCount ?? 0})
+            </button>
+          </div>
+        </div>
+
         <div className="stage2-table-wrap">
           <table className="stage2-table">
             <thead>
               <tr>
                 <th>Company</th>
                 <th>Domain / URL</th>
-                <th>Source</th>
-                <th>Confidence</th>
+                <th>Source / Tavily</th>
+                <th>Match Score</th>
+                <th>Recommendation &amp; Explanation</th>
                 <th>Status</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               {websiteCandidates.length === 0 ? (
-                <tr><td colSpan={6}>No website candidates in this filter.</td></tr>
-              ) : websiteCandidates.map((wc) => (
-                <tr key={wc.id}>
-                  <td>{wc.company_name}</td>
-                  <td>
-                    <a href={wc.website_url} target="_blank" rel="noopener noreferrer">{wc.normalized_domain}</a>
-                    {wc.source_result_url && (
-                      <div style={{ fontSize: '0.72rem', color: '#64748b' }}>
-                        Source: <a href={wc.source_result_url} target="_blank" rel="noopener noreferrer">{wc.source_result_url}</a>
-                      </div>
+                <tr><td colSpan={7}>No website candidates in this filter.</td></tr>
+              ) : websiteCandidates.map((wc) => {
+                let explanation: any = null;
+                try {
+                  explanation = wc.verification_explanation_json ? JSON.parse(wc.verification_explanation_json) : null;
+                } catch {
+                  explanation = null;
+                }
+                const rec = wc.recommended_decision as string | null;
+                const isExpanded = expandedCandidateId === wc.id;
+                return (
+                  <React.Fragment key={wc.id}>
+                    <tr>
+                      <td>
+                        <strong>{wc.company_name}</strong>
+                        {wc.registration_number && (
+                          <div style={{ fontSize: '0.72rem', color: '#64748b' }}>Reg #{wc.registration_number}</div>
+                        )}
+                      </td>
+                      <td>
+                        <a href={wc.website_url} target="_blank" rel="noopener noreferrer">{wc.normalized_domain}</a>
+                        {wc.source_result_url && (
+                          <div style={{ fontSize: '0.72rem', color: '#64748b', maxWidth: '220px', wordBreak: 'break-word' }}>
+                            Source: <a href={wc.source_result_url} target="_blank" rel="noopener noreferrer">{wc.source_result_url}</a>
+                          </div>
+                        )}
+                      </td>
+                      <td style={{ fontSize: '0.8rem' }}>
+                        {wc.discovery_source}
+                        <div>Tavily: {Math.round((wc.discovery_confidence || 0) * 100)}%</div>
+                      </td>
+                      <td>
+                        {wc.verification_score !== null && wc.verification_score !== undefined ? (
+                          <strong>{wc.verification_score}/100</strong>
+                        ) : '—'}
+                      </td>
+                      <td style={{ fontSize: '0.78rem', maxWidth: '280px' }}>
+                        {rec ? (
+                          <div>
+                            <span
+                              className={`status-pill ${
+                                rec === 'auto_approve_recommended'
+                                  ? 'ok'
+                                  : rec === 'manual_review'
+                                    ? 'muted'
+                                    : 'warn'
+                              }`}
+                            >
+                              {rec}
+                            </span>
+                            {wc.verification_error && (
+                              <div style={{ color: '#b91c1c', marginTop: '0.2rem' }}>{wc.verification_error}</div>
+                            )}
+                            {explanation?.reasons?.length > 0 && (
+                              <div style={{ color: '#475569', marginTop: '0.2rem' }}>
+                                {explanation.reasons.slice(0, 3).join(', ')}
+                              </div>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-secondary"
+                              style={{ marginTop: '0.25rem', padding: '0.15rem 0.45rem', fontSize: '0.72rem' }}
+                              onClick={() => setExpandedCandidateId(isExpanded ? null : wc.id)}
+                            >
+                              {isExpanded ? 'Hide Details' : 'Details'}
+                            </button>
+                          </div>
+                        ) : (
+                          <span style={{ color: '#64748b' }}>Not verified yet</span>
+                        )}
+                      </td>
+                      <td>
+                        <span className={`status-pill ${wc.verification_status === 'confirmed' ? 'ok' : wc.verification_status === 'rejected' ? 'muted' : 'warn'}`}>
+                          {wc.verification_status}{wc.auto_approved ? ' (auto)' : ''}
+                        </span>
+                      </td>
+                      <td>
+                        {wc.verification_status !== 'confirmed' && (
+                          <div className="stage2-actions">
+                            <button type="button" className="btn btn-primary" onClick={() => handleResolveWebsite(wc.id, 'approve')}>Approve</button>
+                            <button type="button" className="btn btn-secondary" onClick={() => handleResolveWebsite(wc.id, 'reject')}>Reject</button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                    {isExpanded && explanation && (
+                      <tr>
+                        <td colSpan={7} style={{ background: '#f8fafc', fontSize: '0.78rem', padding: '0.75rem' }}>
+                          <div>
+                            <strong>Strong Identity Evidence:</strong> {explanation.hasStrongIdentityEvidence ? 'Yes' : 'No'} |{' '}
+                            <strong>Verified At:</strong> {wc.verified_at || '—'}
+                          </div>
+                          {explanation.contradictions?.length > 0 && (
+                            <div style={{ color: '#b91c1c', marginTop: '0.25rem' }}>
+                              <strong>Contradictions:</strong> {explanation.contradictions.join('; ')}
+                            </div>
+                          )}
+                          {explanation.breakdown?.length > 0 && (
+                            <ul style={{ margin: '0.35rem 0 0 1.2rem' }}>
+                              {explanation.breakdown.map((b: any, idx: number) => (
+                                <li key={idx}>
+                                  <code>{b.criterion}</code> ({b.points}/{b.maxPoints}, {b.status}): {b.detail}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </td>
+                      </tr>
                     )}
-                  </td>
-                  <td>{wc.discovery_source}</td>
-                  <td>{Math.round((wc.discovery_confidence || 0) * 100)}%</td>
-                  <td><span className={`status-pill ${wc.verification_status === 'confirmed' ? 'ok' : 'warn'}`}>{wc.verification_status}</span></td>
-                  <td>
-                    {wc.verification_status !== 'confirmed' && (
-                      <div className="stage2-actions">
-                        <button type="button" className="btn btn-primary" onClick={() => handleResolveWebsite(wc.id, 'approve')}>Approve</button>
-                        <button type="button" className="btn btn-secondary" onClick={() => handleResolveWebsite(wc.id, 'reject')}>Reject</button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ))}
+                  </React.Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>

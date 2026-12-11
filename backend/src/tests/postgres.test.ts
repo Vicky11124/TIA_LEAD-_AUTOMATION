@@ -104,17 +104,17 @@ test('Postgres.2: Connection pool, migrations 1-10 idempotency, seeds, transacti
     const status = await getDbStatus();
     assert.equal(status.dialect, 'postgres');
     assert.equal(status.journal_mode, 'postgresql');
-    assert.equal(status.migrations.length, 10);
+    assert.equal(status.migrations.length, 11);
     assert.deepEqual(
       status.migrations.map((m) => m.version),
-      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+      [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     );
     // Never expose credentials in status.path
     assert.ok(status.path && !status.path.includes(':postgres@'));
 
     // Re-run migrations idempotently
     const secondRun = await runMigrations(db);
-    assert.equal(secondRun.length, 10);
+    assert.equal(secondRun.length, 11);
 
     const pgTables = await db.all<Array<{ table_name: string }>>(
       `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`
@@ -168,7 +168,7 @@ test('Postgres.2: Connection pool, migrations 1-10 idempotency, seeds, transacti
     const healthJson: any = await healthRes.json();
     assert.equal(healthJson.status, 'ok');
     assert.equal(healthJson.dialect, 'postgres');
-    assert.equal(healthJson.migration_version, 10);
+    assert.equal(healthJson.migration_version, 11);
     assert.equal(healthJson.businesses_count, 1);
 
     const bizRes = await fetch(`${baseUrl}/api/businesses?filterEmail=true&filterWebsite=true&filterPhone=true`);

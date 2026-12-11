@@ -45,7 +45,7 @@ interface RobotsRule {
   pattern: string;
 }
 
-interface ParsedRobots {
+export interface ParsedRobots {
   rules: RobotsRule[];
   crawlDelayMs?: number;
 }
@@ -125,7 +125,7 @@ function getPathPriority(urlStr: string): number {
   return 10;
 }
 
-function hasRestrictedExtension(urlStr: string): boolean {
+export function hasRestrictedExtension(urlStr: string): boolean {
   try {
     const pathname = new URL(urlStr).pathname.toLowerCase();
     for (const ext of SKIP_EXTENSIONS) {
@@ -135,7 +135,7 @@ function hasRestrictedExtension(urlStr: string): boolean {
   return false;
 }
 
-function isRestrictedPath(urlStr: string): boolean {
+export function isRestrictedPath(urlStr: string): boolean {
   try {
     const pathname = new URL(urlStr).pathname;
     return RESTRICTED_PATH_PATTERNS.some((rx) => rx.test(pathname));
@@ -222,7 +222,7 @@ export function isAllowedByRobots(robots: ParsedRobots | undefined, urlStr: stri
   return allowed;
 }
 
-function detectCaptchaOrLoginGate(html: string): boolean {
+export function detectCaptchaOrLoginGate(html: string): boolean {
   const lower = html.toLowerCase();
   if (
     lower.includes('g-recaptcha') ||
@@ -293,7 +293,7 @@ function parseRetryAfterMs(headerVal: string | string[] | undefined, fallbackMs:
   return fallbackMs;
 }
 
-class DomainRateGate {
+export class DomainRateGate {
   private lastRequestAt = new Map<string, number>();
   private inFlight = new Map<string, number>();
 
@@ -317,7 +317,7 @@ class DomainRateGate {
   }
 }
 
-async function fetchWithRetry(
+export async function fetchWithRetry(
   fetcher: HttpFetcher,
   url: string,
   domain: string,

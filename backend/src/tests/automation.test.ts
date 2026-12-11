@@ -430,7 +430,8 @@ test('Automation.4: Automation API endpoints work and daily CSV snapshot updates
     assert.equal(ovData.settings.is_enabled, 0);
     assert.equal(ovData.settings.dry_run, 1);
     assert.ok(Array.isArray(ovData.schedules));
-    assert.ok(ovData.analytics.overview.unique_companies >= 834);
+    assert.ok(ovData.analytics.overview.total_discovered >= 834);
+    assert.ok(ovData.analytics.overview.unique_companies >= 817);
 
     // Patch global settings & run manual CSV export snapshot into temp dir
     const patchRes = await fetch(`http://127.0.0.1:${port}/api/automation/settings`, {

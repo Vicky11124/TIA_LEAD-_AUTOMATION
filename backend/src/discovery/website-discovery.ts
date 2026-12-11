@@ -833,7 +833,7 @@ export async function listTavilyDiscoveryLogs(
 
 export async function listWebsiteCandidates(
   db: Database,
-  options: { status?: string; companyId?: number; page?: number; pageSize?: number } = {}
+  options: { status?: string; recommendedDecision?: string; companyId?: number; page?: number; pageSize?: number } = {}
 ) {
   const page = Math.max(1, options.page || 1);
   const pageSize = Math.min(200, Math.max(1, options.pageSize || 25));
@@ -844,6 +844,10 @@ export async function listWebsiteCandidates(
   if (options.status) {
     conds.push('wc.verification_status = ?');
     params.push(options.status);
+  }
+  if (options.recommendedDecision) {
+    conds.push('wc.recommended_decision = ?');
+    params.push(options.recommendedDecision);
   }
   if (options.companyId) {
     conds.push('wc.company_id = ?');
@@ -856,11 +860,12 @@ export async function listWebsiteCandidates(
     params
   );
   const items = await db.all<any[]>(
-    `SELECT wc.*, b.name as company_name, b.country_code, b.city, b.website_discovery_status
+    `SELECT wc.*, b.name as company_name, b.registration_number, b.country_code, b.city, b.zip,
+            b.website as confirmed_website, b.website_discovery_status
      FROM website_candidates wc
      JOIN businesses b ON b.id = wc.company_id
      ${where}
-     ORDER BY wc.id DESC
+     ORDER BY wc.verification_score DESC NULLS LAST, wc.id DESC
      LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]
   );
@@ -879,14 +884,15 @@ export async function resolveWebsiteCandidate(
   db: Database,
   candidateId: number,
   action: 'approve' | 'reject',
-  reviewedBy: string = 'operator'
+  reviewedBy: string = 'operator',
+  authorizeOverwrite: boolean = false
 ): Promise<{ ok: boolean; status: string }> {
   const cand = await db.get<any>(`SELECT * FROM website_candidates WHERE id = ?`, [candidateId]);
   if (!cand) throw new Error(`Website candidate ${candidateId} not found`);
 
   if (action === 'reject') {
     await db.run(
-      `UPDATE website_candidates SET verification_status = 'rejected', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      `UPDATE website_candidates SET verification_status = 'rejected', auto_approved = 0, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [reviewedBy, candidateId]
     );
     const remaining = await db.get<{ c: number }>(
@@ -902,9 +908,25 @@ export async function resolveWebsiteCandidate(
     return { ok: true, status: 'rejected' };
   }
 
+  const company = await db.get<any>(
+    `SELECT id, website, domain, website_discovery_status FROM businesses WHERE id = ?`,
+    [cand.company_id]
+  );
+  const hasExistingConfirmed =
+    company &&
+    company.website_discovery_status === 'confirmed' &&
+    Boolean(company.website && String(company.website).trim()) &&
+    String(company.domain || '').toLowerCase() !== String(cand.normalized_domain || '').toLowerCase();
+
+  if (hasExistingConfirmed && !authorizeOverwrite) {
+    throw new Error(
+      `Company #${cand.company_id} already has a confirmed website (${company.website}). Explicit overwrite authorization is required.`
+    );
+  }
+
   await withDbTransaction(db, async (tx) => {
     await tx.run(
-      `UPDATE website_candidates SET verification_status = 'confirmed', reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
+      `UPDATE website_candidates SET verification_status = 'confirmed', auto_approved = 0, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP WHERE id = ?`,
       [reviewedBy, candidateId]
     );
     await tx.run(

@@ -922,6 +922,26 @@ export const PG_MIGRATIONS: PgMigration[] = [
           ON website_discovery_logs(status);
       `);
     }
+  },
+  {
+    version: 11,
+    name: '011_website_candidate_verification',
+    up: async (db: AppDatabase) => {
+      await ensurePgColumn(db, 'website_candidates', 'verification_score', 'INTEGER');
+      await ensurePgColumn(db, 'website_candidates', 'recommended_decision', 'TEXT');
+      await ensurePgColumn(db, 'website_candidates', 'verification_explanation_json', 'TEXT');
+      await ensurePgColumn(db, 'website_candidates', 'extracted_identity_json', 'TEXT');
+      await ensurePgColumn(db, 'website_candidates', 'verified_at', 'TIMESTAMPTZ');
+      await ensurePgColumn(db, 'website_candidates', 'auto_approved', 'SMALLINT NOT NULL DEFAULT 0');
+      await ensurePgColumn(db, 'website_candidates', 'verification_error', 'TEXT');
+
+      await ensurePgColumn(db, 'automation_settings', 'auto_verify_candidates', 'SMALLINT NOT NULL DEFAULT 0');
+
+      await db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_website_candidates_decision
+          ON website_candidates(recommended_decision, verification_status);
+      `);
+    }
   }
 ];
 

@@ -10,6 +10,13 @@ import {
   runTavilyWebsiteDiscovery,
   runWebsiteDiscovery
 } from '../discovery/website-discovery';
+import {
+  bulkApproveVerifiedCandidates,
+  getVerificationSummary,
+  requestVerificationStop,
+  setAutoVerifySetting,
+  verifyWebsiteCandidates
+} from '../discovery/candidate-verifier';
 import { testTavilyConnection } from '../discovery/tavily-search';
 import {
   cancelCrawlJob,
@@ -36,10 +43,87 @@ export function createStage3Router(): Router {
       const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
       const pageSize = Math.min(200, Math.max(1, parseInt(String(req.query.pageSize || '25'), 10) || 25));
       const status = (req.query.status as string | undefined) || undefined;
+      const recommendedDecision = (req.query.recommendedDecision as string | undefined) || undefined;
       const companyId = req.query.companyId ? parseInt(String(req.query.companyId), 10) : undefined;
-      res.json(await listWebsiteCandidates(db, { status, companyId, page, pageSize }));
+      res.json(await listWebsiteCandidates(db, { status, recommendedDecision, companyId, page, pageSize }));
     } catch (err: any) {
       res.status(500).json({ error: err?.message || 'Failed to list website candidates' });
+    }
+  });
+
+  router.get('/discovery/candidates/verification-summary', async (_req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      res.json(await getVerificationSummary(db));
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load verification summary' });
+    }
+  });
+
+  router.patch('/discovery/verification/settings', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const autoVerifyEnabled = Boolean(req.body?.autoVerifyEnabled);
+      const updated = await setAutoVerifySetting(db, autoVerifyEnabled);
+      res.json({
+        ...updated,
+        summary: await getVerificationSummary(db)
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Failed to update verification settings' });
+    }
+  });
+
+  router.post('/discovery/candidates/verify', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const {
+        candidateIds,
+        companyIds,
+        limit,
+        applyAutoDecisions,
+        authorizeOverwrite,
+        reverifyAlreadyVerified
+      } = req.body || {};
+
+      const result = await verifyWebsiteCandidates(db, {
+        candidateIds: Array.isArray(candidateIds) ? candidateIds.map(Number).filter(Boolean) : undefined,
+        companyIds: Array.isArray(companyIds) ? companyIds.map(Number).filter(Boolean) : undefined,
+        limit: limit ? Math.min(50, Math.max(1, Number(limit))) : 25,
+        applyAutoDecisions: Boolean(applyAutoDecisions),
+        authorizeOverwrite: Boolean(authorizeOverwrite),
+        reverifyAlreadyVerified: Boolean(reverifyAlreadyVerified)
+      });
+
+      res.json({
+        ...result,
+        summary: await getVerificationSummary(db)
+      });
+    } catch (err: any) {
+      const msg = err?.message || 'Candidate verification failed';
+      res.status(msg.includes('already in progress') ? 409 : 400).json({ error: msg });
+    }
+  });
+
+  router.post('/discovery/candidates/verify/stop', (_req: Request, res: Response) => {
+    res.json(requestVerificationStop());
+  });
+
+  router.post('/discovery/candidates/bulk-approve', async (req: Request, res: Response) => {
+    try {
+      const db = getDb();
+      const { candidateIds, reviewedBy, authorizeOverwrite } = req.body || {};
+      const result = await bulkApproveVerifiedCandidates(db, {
+        candidateIds: Array.isArray(candidateIds) ? candidateIds.map(Number).filter(Boolean) : undefined,
+        reviewedBy: reviewedBy || 'operator_bulk',
+        authorizeOverwrite: Boolean(authorizeOverwrite)
+      });
+      res.json({
+        ...result,
+        summary: await getVerificationSummary(db)
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || 'Bulk approval failed' });
     }
   });
 
@@ -80,7 +164,15 @@ export function createStage3Router(): Router {
         res.status(400).json({ error: 'Valid candidate id and action (approve|reject) required' });
         return;
       }
-      res.json(await resolveWebsiteCandidate(db, id, action, req.body?.reviewedBy || 'operator'));
+      res.json(
+        await resolveWebsiteCandidate(
+          db,
+          id,
+          action,
+          req.body?.reviewedBy || 'operator',
+          Boolean(req.body?.authorizeOverwrite)
+        )
+      );
     } catch (err: any) {
       res.status(400).json({ error: err?.message || 'Failed to resolve website candidate' });
     }

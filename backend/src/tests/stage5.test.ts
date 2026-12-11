@@ -80,6 +80,9 @@ test('Stage 5.1: Authoritative 11-rule qualification, duplicate/pending/provenan
       [mismatch.id]
     );
 
+    const dupBeforeRow = await db.get<{ c: number }>(`SELECT COUNT(*) as c FROM businesses WHERE COALESCE(is_duplicate, 0) = 1`);
+    const dupBefore = dupBeforeRow?.c || 0;
+
     // Create a duplicate and a pending-review company
     const dupRes = await db.run(
       `INSERT INTO businesses (name, domain, website, country_code, country, general_email, email, main_phone, phone, is_duplicate, merged_into_id, source, contact_source_url)
@@ -133,7 +136,7 @@ test('Stage 5.1: Authoritative 11-rule qualification, duplicate/pending/provenan
     assert.ok(qcSum.rejectionReasons.length >= 1);
 
     const dupReport = await getQualityControlReport(db, { category: 'duplicates', page: 1, pageSize: 10 });
-    assert.equal(dupReport.total, 1);
+    assert.equal(dupReport.total, dupBefore + 1);
 
     // Confirm original records remain intact
     const origCount = await db.get<{ c: number }>(
